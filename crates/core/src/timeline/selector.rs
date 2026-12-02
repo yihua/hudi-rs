@@ -26,7 +26,6 @@ use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct InstantRange {
     timezone: String,
@@ -70,7 +69,7 @@ impl InstantRange {
 
     /// A range that admits exactly the instants in `instants`, and nothing else.
     ///
-    /// See [`Self::explicit_instants`] for why a window cannot stand in for this.
+    /// See `Self::explicit_instants` for why a window cannot stand in for this.
     pub fn exact_match<I, S>(instants: I, timezone: &str) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -210,7 +209,6 @@ impl InstantRange {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineSelector {
     timezone: String,
@@ -237,7 +235,6 @@ pub struct TimelineSelector {
     timeline_layout_version: isize,
 }
 
-#[allow(dead_code)]
 impl TimelineSelector {
     fn get_timezone_from_configs(hudi_configs: &HudiConfigs) -> String {
         hudi_configs

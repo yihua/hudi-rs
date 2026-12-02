@@ -302,7 +302,13 @@ pub struct Pass2Result {
     pub current_instant_log_blocks: VecDeque<LogBlock>,
     /// Dedup guard — instants whose blocks are enqueued.
     /// Recorded for parity with Java's scan result; nothing reads it back here.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Java keeps this dedup guard local to the scan; only the tests read the set back"
+        )
+    )]
     pub instant_times_included: HashSet<String>,
     /// Which instant times actually contributed blocks (ordered output).
     pub valid_block_instants: Vec<String>,
@@ -447,7 +453,10 @@ pub struct BaseHoodieLogRecordReader {
     /// Carried for parity. Nothing reads it, so it is inert — the completion gate
     /// below is what actually decides whether an inflight instant is admitted,
     /// and `ReaderParameters` never sets this true.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Java's `allowInflightInstants` escape hatch for the completed/inflight check; `ReaderParameters` never sets it to true"
+    )]
     pub allow_inflight_instants: bool,
     /// Inputs for the Gate-3 completed/inflight check. `Some` only for
     /// table version < 8 (v1 timeline layout); `None` for v8+ and when no timeline is available,
@@ -600,54 +609,75 @@ impl BaseHoodieLogRecordReader {
     ///
     /// Point-wise record lookups are only enabled when scanner is NOT in
     /// full-scan mode.
-    /// Java-parity accessors over the scan result; the reader reads the fields it
-    /// owns directly.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Java's `shouldLookupRecords`, which tells the log reader to enable point lookups; this reader has no point-lookup path yet"
+    )]
     pub fn should_lookup_records(&self) -> bool {
         !self.force_full_scan
     }
 
     // ── Getters (mirrors Java's getter methods on BaseHoodieLogRecordReader) ──
 
-    /// Java-parity accessors over the scan stats.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getProgress()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getProgress` (Lombok `@Getter` on `progress`); no caller here reports scan progress yet"
+    )]
     pub fn get_progress(&self) -> f32 {
         self.progress
     }
 
-    /// Java-parity accessors over the scan stats; the loader copies the struct's
-    /// fields into `HoodieReadStats` directly.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getTotalLogFiles()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getTotalLogFiles`; the loader copies the stats fields into `HoodieReadStats` directly"
+    )]
     pub fn get_total_log_files(&self) -> u64 {
         self.total_log_files
     }
 
-    /// Java-parity accessors; see `get_total_log_files`.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getTotalLogRecords()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getTotalLogRecords`; the loader copies the stats fields into `HoodieReadStats` directly"
+    )]
     pub fn get_total_log_records(&self) -> u64 {
         self.total_log_records
     }
 
-    /// See `get_total_log_files`.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getTotalLogBlocks()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getTotalLogBlocks`; the loader copies the stats fields into `HoodieReadStats` directly"
+    )]
     pub fn get_total_log_blocks(&self) -> u64 {
         self.total_log_blocks
     }
 
-    /// See `get_total_log_files`.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getTotalRollbacks()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getTotalRollbacks`; the loader copies the stats fields into `HoodieReadStats` directly"
+    )]
     pub fn get_total_rollbacks(&self) -> u64 {
         self.total_rollbacks
     }
 
-    /// See `get_total_log_files`.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getTotalCorruptBlocks()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getTotalCorruptBlocks`; the loader copies the stats fields into `HoodieReadStats` directly"
+    )]
     pub fn get_total_corrupt_blocks(&self) -> u64 {
         self.total_corrupt_blocks
     }
 
-    /// See `get_total_log_files`.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getValidBlockInstants()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getValidBlockInstants` (Lombok `@Getter`), which `LogScanningRecordBufferLoader` calls; here `HoodieMergedLogRecordReader::into_parts` moves the list out to the loader instead"
+    )]
     pub fn get_valid_block_instants(&self) -> &[String] {
         &self.valid_block_instants
     }
@@ -885,6 +915,11 @@ impl BaseHoodieLogRecordReader {
         } else {
             None
         })
+        // What a parquet block is checked against before that filter is pushed
+        // into it. Without a table schema the filter is withheld from parquet
+        // blocks, as the base file read withholds it when the repair cannot be
+        // ruled out.
+        .with_repair_table_schema(self.reader_context.schema_handler.table_schema.clone())
         .with_reader_schema(
             self.reader_context
                 .schema_handler
@@ -2380,5 +2415,84 @@ mod tests {
             gated.instant_to_blocks_map.contains_key("T2_done"),
             "the committed instant must still be merged"
         );
+    }
+
+    /// A reader whose context carries `row_filter` under `mor_pk_safe`, for
+    /// asserting what `block_decoder` installs. The gate lives here rather than
+    /// in `Decoder`, so it is tested here.
+    fn reader_with(
+        mor_pk_safe: bool,
+        row_filter: Option<crate::storage::RowFilterBuilder>,
+    ) -> BaseHoodieLogRecordReader {
+        let mut ctx = ReaderContext::empty();
+        ctx.table_config.insert(
+            crate::config::table::HudiTableConfig::OrderingFields
+                .as_ref()
+                .to_string(),
+            "ts".to_string(),
+        );
+        ctx.rebuild_record_context(String::new());
+        ctx.mor_pk_safe = mor_pk_safe;
+        ctx.row_filter_builder = row_filter;
+        BaseHoodieLogRecordReader {
+            reader_context: Arc::new(ctx),
+            storage: Storage::new_with_base_url(
+                crate::storage::util::parse_uri("file:///tmp").unwrap(),
+            )
+            .unwrap(),
+            log_file_paths: vec![],
+            latest_instant_time: "20260101000000000".to_string(),
+            instant_range: None,
+            force_full_scan: false,
+            record_buffer: make_test_buffer(),
+            allow_inflight_instants: false,
+            completion_gate_inputs: None,
+            valid_block_instants: vec![],
+            total_log_files: 0,
+            total_log_blocks: 0,
+            total_log_records: 0,
+            total_corrupt_blocks: 0,
+            total_rollbacks: 0,
+            progress: 0.0,
+            log_block_read_us: 0,
+            log_block_fetch_us: 0,
+            log_block_decode_us: 0,
+            merge_upsert_us: 0,
+            merge_insert_us: 0,
+        }
+    }
+
+    fn a_row_filter_builder() -> crate::storage::RowFilterBuilder {
+        Arc::new(|_, _| None)
+    }
+
+    /// The decoder checks each parquet block against the table schema before
+    /// pushing the filter. The required schema is not a substitute: with no table
+    /// schema the decoder gets nothing, and so withholds the filter.
+    #[test]
+    fn log_block_decoder_checks_parquet_blocks_against_the_table_schema() {
+        let schema = |name: &str| {
+            Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                name,
+                arrow_schema::DataType::Utf8,
+                true,
+            )]))
+        };
+        let with_schemas = |table: Option<arrow_schema::SchemaRef>,
+                            required: Option<arrow_schema::SchemaRef>| {
+            let mut reader = reader_with(true, Some(a_row_filter_builder()));
+            let mut ctx = (*reader.reader_context).clone();
+            ctx.schema_handler.table_schema = table;
+            ctx.schema_handler.required_schema = required;
+            reader.reader_context = Arc::new(ctx);
+            reader.block_decoder().repair_table_schema().cloned()
+        };
+
+        assert_eq!(
+            with_schemas(Some(schema("table")), Some(schema("required"))),
+            Some(schema("table"))
+        );
+        assert_eq!(with_schemas(None, Some(schema("required"))), None);
+        assert_eq!(with_schemas(None, None), None);
     }
 }

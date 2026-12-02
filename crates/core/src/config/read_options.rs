@@ -43,8 +43,9 @@ use crate::expr::filter::{Filter, from_str_tuples};
 ///
 /// # Example
 ///
-/// ```ignore
-/// use hudi::table::{ReadOptions, QueryType};
+/// ```
+/// # fn main() -> hudi_core::error::Result<()> {
+/// use hudi_core::table::{QueryType, ReadOptions};
 ///
 /// let options = ReadOptions::new()
 ///     .with_filters([("city", "=", "san_francisco")])?
@@ -63,6 +64,8 @@ use crate::expr::filter::{Filter, from_str_tuples};
 /// // Read-optimized snapshot (skip log files)
 /// let options = ReadOptions::new()
 ///     .with_hudi_option("hoodie.read.use.read_optimized.mode", "true");
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct ReadOptions {
@@ -275,10 +278,6 @@ impl ReadOptions {
         }
     }
 
-    /// The target batch size (rows per batch) for streaming reads, if set.
-    /// Errors if the stored string is not a valid `usize` or if the value is `0`
-    /// (a zero-row batch yields no batches at the parquet stream reader and is
-    /// almost certainly a caller mistake).
     /// Fill in defaults from the given configs for keys not already set.
     ///
     /// Values already present in this `ReadOptions` take precedence.
@@ -296,6 +295,10 @@ impl ReadOptions {
         Ok(resolved)
     }
 
+    /// The target batch size (rows per batch) for streaming reads, if set.
+    /// Errors if the stored string is not a valid `usize` or if the value is `0`
+    /// (a zero-row batch yields no batches at the parquet stream reader and is
+    /// almost certainly a caller mistake).
     pub fn batch_size(&self) -> crate::Result<Option<usize>> {
         let key = HudiReadConfig::StreamBatchSize.as_ref();
         match self.hudi_options.get(key) {
