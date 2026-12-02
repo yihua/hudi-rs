@@ -246,15 +246,19 @@ impl PartitionPruner {
     /// independently meaningful value), a hive-style segment that doesn't parse
     /// as `key=value`, or a cast/compare error — is treated as unconstrained,
     /// never as a reason to reject. Only a segment that positively fails an
-    /// already-resolved filter returns `false`.
+    /// already-resolved filter returns `false`. Each segment resolves through
+    /// the same `resolve_segment` as `should_include`, so a prefix of a
+    /// well-formed path is never rejected when `should_include` would admit
+    /// the full path.
     ///
     /// `is_hive_style && is_url_encoded` is required unconditionally, matching
-    /// Java's `FileSystemBackedTableMetadata` (line 157) — regardless of field
-    /// count. `is_hive_style` is needed because without `key=value` labels
-    /// there's no independent way to verify a split segment lines up with its
-    /// schema field at all. `is_url_encoded` is needed even for a single
-    /// field: without it, a value containing a literal `/` splits across an
-    /// extra physical directory level (e.g. `region=b/c` on disk for a value
+    /// the check in Java's
+    /// `FileSystemBackedTableMetadata.getPartitionPathWithPathPrefixes` —
+    /// regardless of field count. `is_hive_style` is needed because without
+    /// `key=value` labels there's no independent way to verify a split segment
+    /// lines up with its schema field at all. `is_url_encoded` is needed even
+    /// for a single field: without it, a value containing a literal `/` splits
+    /// across an extra physical directory level (e.g. `region=b/c` on disk for a value
     /// `"b/c"`), and a mid-descent prefix that has only resolved the first
     /// level (`region=b`) has no way to tell that genuinely-short value apart
     /// from one truncated by such a stray `/` — the `parts.len()` check below
@@ -278,23 +282,14 @@ impl PartitionPruner {
             return true;
         }
 
-        let parts = match self.split_segments(partial_path) {
-            Ok(p) => p,
-            Err(_) => return true,
-        };
+        let parts: Vec<&str> = partial_path.split('/').collect();
         if parts.len() > self.schema.fields().len() {
             return true;
         }
 
-        // `is_hive_style` is guaranteed by the gate above, so every segment
-        // is expected to parse as `key=value`.
-        for (field, part) in self.schema.fields().iter().zip(parts.iter()) {
-            let value = match part.split_once('=') {
-                Some((name, v)) if name == field.name() => v,
-                _ => continue,
-            };
-            let scalar = match SchemableFilter::cast_value(&[value], field.data_type()) {
-                Ok(s) => s,
+        for (field, part) in self.schema.fields().iter().zip(parts) {
+            let value = match self.resolve_segment(field, part) {
+                Ok(v) => v,
                 Err(_) => continue,
             };
             for filter in self
@@ -302,10 +297,16 @@ impl PartitionPruner {
                 .iter()
                 .filter(|f| f.field.name() == field.name())
             {
-                if let Ok(result) = filter.apply_comparison(&scalar)
-                    && !result.value(0)
-                {
-                    return false;
+                match &value {
+                    Some(scalar) => {
+                        if let Ok(result) = filter.apply_comparison(scalar)
+                            && !result.value(0)
+                        {
+                            return false;
+                        }
+                    }
+                    // A null partition value satisfies no comparison.
+                    None => return false,
                 }
             }
         }
@@ -374,32 +375,14 @@ impl PartitionPruner {
         Ok(transformed)
     }
 
-    /// Splits a partition path into its literal `/`-separated segments,
-    /// decoding each segment independently — rather than decoding the whole
-    /// path and then splitting.
-    ///
-    /// Splitting on the raw path first is required: a value containing a `/`
-    /// is only ever safe to store because it gets percent-encoded to `%2F`
-    /// before being written to disk, so a literal `/` in the raw path is
-    /// always a genuine segment boundary. Decoding first would turn that
-    /// `%2F` back into `/` before splitting, corrupting the boundary and
-    /// silently shifting every field after it. Mirrors Java's
-    /// `AbstractHoodieTableMetadata.extractPartitionValues`.
-    fn split_segments(&self, path: &str) -> Result<Vec<String>> {
-        if path.is_empty() {
-            return Ok(Vec::new());
-        }
-        path.split('/')
-            .map(|segment| {
-                if self.is_url_encoded {
-                    Ok(percent_encoding::percent_decode(segment.as_bytes())
-                        .decode_utf8()?
-                        .into_owned())
-                } else {
-                    Ok(segment.to_string())
-                }
-            })
-            .collect()
+    fn decode(&self, value: &str) -> Result<String> {
+        Ok(if self.is_url_encoded {
+            percent_encoding::percent_decode(value.as_bytes())
+                .decode_utf8()?
+                .into_owned()
+        } else {
+            value.to_string()
+        })
     }
 
     /// Partition values by field; `None` is a null value.
@@ -407,22 +390,12 @@ impl PartitionPruner {
         &self,
         partition_path: &str,
     ) -> Result<HashMap<String, Option<Scalar<ArrayRef>>>> {
-        let decode = |value: &str| -> Result<String> {
-            Ok(if self.is_url_encoded {
-                percent_encoding::percent_decode(value.as_bytes())
-                    .decode_utf8()?
-                    .into_owned()
-            } else {
-                value.to_string()
-            })
-        };
-
         // Special case: single _hoodie_partition_path field uses the whole path as-is
         if self.schema.fields().len() == 1
             && self.schema.field(0).name() == MetaField::PartitionPath.as_ref()
         {
             let scalar = SchemableFilter::cast_value(
-                &[decode(partition_path)?.as_str()],
+                &[self.decode(partition_path)?.as_str()],
                 &arrow_schema::DataType::Utf8,
             )?;
             return Ok(HashMap::from([(
@@ -445,39 +418,44 @@ impl PartitionPruner {
             .fields()
             .iter()
             .zip(parts)
-            .map(|(field, part)| {
-                let value = if self.is_hive_style {
-                    let (name, value) = part.split_once('=').ok_or(InvalidPartitionPath(
-                        format!("Partition path should be hive-style but got {part}"),
-                    ))?;
-                    if name != field.name() {
-                        return Err(InvalidPartitionPath(format!(
-                            "Partition path should contain {} but got {}",
-                            field.name(),
-                            name
-                        )));
-                    }
-                    value
-                } else {
-                    part
-                };
-                // Java writes nulls here, and empty strings too for a string
-                // field, which a filter evaluates as `''`. The row mask cannot
-                // correct this decision when partition columns are dropped.
-                if value == DEFAULT_PARTITION_PATH {
-                    let empty = matches!(
-                        field.data_type(),
-                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                    )
-                    .then(|| SchemableFilter::cast_value(&[""], field.data_type()))
-                    .transpose()?;
-                    return Ok((field.name().to_string(), empty));
-                }
-                let value = decode(value)?;
-                let scalar = SchemableFilter::cast_value(&[value.as_str()], field.data_type())?;
-                Ok((field.name().to_string(), Some(scalar)))
-            })
+            .map(|(field, part)| Ok((field.name().to_string(), self.resolve_segment(field, part)?)))
             .collect()
+    }
+
+    /// Resolves one `/`-separated partition path segment to the value of `field`, the
+    /// schema field at that segment's position; `None` is a null value.
+    fn resolve_segment(&self, field: &Field, part: &str) -> Result<Option<Scalar<ArrayRef>>> {
+        let value = if self.is_hive_style {
+            let (name, value) = part.split_once('=').ok_or(InvalidPartitionPath(format!(
+                "Partition path should be hive-style but got {part}"
+            )))?;
+            if name != field.name() {
+                return Err(InvalidPartitionPath(format!(
+                    "Partition path should contain {} but got {}",
+                    field.name(),
+                    name
+                )));
+            }
+            value
+        } else {
+            part
+        };
+        // Java writes nulls here, and empty strings too for a string
+        // field, which a filter evaluates as `''`. The row mask cannot
+        // correct this decision when partition columns are dropped.
+        if value == DEFAULT_PARTITION_PATH {
+            return matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+            .then(|| SchemableFilter::cast_value(&[""], field.data_type()))
+            .transpose();
+        }
+        let value = self.decode(value)?;
+        Ok(Some(SchemableFilter::cast_value(
+            &[value.as_str()],
+            field.data_type(),
+        )?))
     }
 }
 
@@ -751,8 +729,58 @@ mod tests {
         assert!(pruner.should_include_prefix("date=2023-02-01/category=A%2FB"));
     }
 
+    /// The default partition resolves as it does for `should_include`: `''` for
+    /// a string field, null for the others.
+    #[test]
+    fn test_partition_pruner_should_include_prefix_default_partition_is_empty_or_null() {
+        let schema = create_test_schema();
+        let configs = create_hudi_configs(true, true);
+        let pruner = |filter: (&str, &str, &str)| {
+            let filter = Filter::try_from(filter).unwrap();
+            PartitionPruner::new(&[filter], &schema, &configs).unwrap()
+        };
+        let default_category = "date=2023-02-01/category=__HIVE_DEFAULT_PARTITION__";
+        assert!(pruner(("category", "=", "")).should_include_prefix(default_category));
+        assert!(pruner(("category", "<", "B")).should_include_prefix(default_category));
+        assert!(!pruner(("category", "=", "A")).should_include_prefix(default_category));
+        let default_count = "date=2023-02-01/category=A/count=__HIVE_DEFAULT_PARTITION__";
+        assert!(!pruner(("count", "=", "10")).should_include_prefix(default_count));
+        assert!(!pruner(("count", "!=", "10")).should_include_prefix(default_count));
+
+        // No prefix of a path is pruned when the full path is included.
+        let filters = [
+            ("category", "=", ""),
+            ("category", "<", "B"),
+            ("category", "=", "A"),
+            ("count", "=", "10"),
+            ("count", "!=", "10"),
+            ("date", ">", "2023-01-01"),
+        ];
+        let paths = [
+            "date=2023-02-01/category=__HIVE_DEFAULT_PARTITION__/count=10",
+            "date=2023-02-01/category=A/count=__HIVE_DEFAULT_PARTITION__",
+            "date=2023-02-01/category=A/count=10",
+        ];
+        for filter in filters {
+            let pruner = pruner(filter);
+            for path in paths {
+                if !pruner.should_include(path) {
+                    continue;
+                }
+                let segments: Vec<&str> = path.split('/').collect();
+                for depth in 1..=segments.len() {
+                    let prefix = segments[..depth].join("/");
+                    assert!(
+                        pruner.should_include_prefix(&prefix),
+                        "{filter:?} includes {path} but prunes its prefix {prefix}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A prefix segment whose percent-encoding decodes to invalid UTF-8 can't
-    /// be safely compared, so `split_segments` fails and `should_include_prefix`
+    /// be safely compared, so resolving it fails and `should_include_prefix`
     /// must fail open rather than propagate the error.
     #[test]
     fn test_partition_pruner_should_include_prefix_invalid_percent_encoding_fails_open() {
