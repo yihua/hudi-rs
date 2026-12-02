@@ -18,6 +18,8 @@
  */
 //! Core library of hudi-rs, a native Rust implementation of [Apache Hudi](https://hudi.apache.org).
 //!
+//! (CI cache warm-start test: this edit forces hudi-core and every crate above it to rebuild.)
+//!
 //! Most applications depend on the [`hudi`](https://docs.rs/hudi) crate, which re-exports this one;
 //! the [Python and Rust quick start guide][quick start guide] walks through it, and the `hudi`
 //! crate docs list every resource (API references, quick starts, examples, specs). The main entry
