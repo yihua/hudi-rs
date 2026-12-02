@@ -34,6 +34,7 @@ on:
   pull_request:
     branches:
       - main
+      - release/**
     paths-ignore:
       - '**.md'
       - '.github/ISSUE_TEMPLATE/**'
@@ -84,7 +85,7 @@ jobs:
           # A pull request can restore caches from main but not from another
           # pull request, and pull request saves evict main's under the
           # repository cache limit, so only main saves.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/release/ci-cache-test' }}
       - name: Rust unit tests with coverage report
         run: make coverage-xml
       - name: Upload coverage report
@@ -109,7 +110,7 @@ jobs:
           # The image is part of the key: a target cache built on another Ubuntu
           # release carries that image's system-library link decisions.
           key: no-spill-backend-ubuntu-24.04
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/release/ci-cache-test' }}
       # Deliberately no clang/libclang: if a change makes the default-off build
       # pull rocksdb back in, this job fails to compile rather than quietly
       # reintroducing the native dependency.
@@ -197,7 +198,7 @@ jobs:
           # The image is part of the key: a target cache built on another Ubuntu
           # release carries that image's system-library link decisions.
           key: msrv-ubuntu-24.04
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/release/ci-cache-test' }}
       - name: Check the workspace on the MSRV
         run: cargo +"$MSRV" check --workspace --all-targets --all-features
 
@@ -245,7 +246,7 @@ jobs:
           # Cache based on Python version and OS for better hit rate
           shared-key: "python-binding-${{ matrix.os }}-py${{ matrix.python-version }}"
           # Only main saves; see rust-tests.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/release/ci-cache-test' }}
 
       - name: install uv and set the python version
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -254,7 +255,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
           cache-dependency-glob: "python/pyproject.toml"
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          save-cache: ${{ github.ref == 'refs/heads/release/ci-cache-test' }}
 
       # maturin build defaults the abi3 wheel's deployment target to 11.0 while
       # maturin develop leaves it unset. C build scripts track the variable, so
@@ -348,7 +349,7 @@ jobs:
         run: |
           sudo chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE/.cargo $GITHUB_WORKSPACE/target $GITHUB_WORKSPACE/python/target $GITHUB_WORKSPACE/.uv-cache || true
       - name: Save integration build artifacts
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/release/ci-cache-test'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -416,7 +417,7 @@ jobs:
           python -m pip install dist/*.whl
           python -c "import hudi; print(hudi.__file__)"
       - name: Save the wheel build's target directory
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/release/ci-cache-test'
         uses: actions/cache/save@v6
         with:
           path: target
