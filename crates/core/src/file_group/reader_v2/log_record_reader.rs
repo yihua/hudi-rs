@@ -969,7 +969,7 @@ impl BaseHoodieLogRecordReader {
     fn window_request(blocks: &mut [LogBlock], batch: &[usize]) -> Option<WindowRequest> {
         use crate::file_group::log_file::log_block::DeferredContent;
 
-        let DeferredContent { fetcher, .. } = blocks[batch.first()?].deferred_content.as_ref()?;
+        let DeferredContent { fetcher, .. } = blocks[*batch.first()?].deferred_content.as_ref()?;
         let fetcher = fetcher.clone();
         let mut parts = Vec::with_capacity(batch.len());
         for idx in batch {
