@@ -329,6 +329,22 @@ pub trait HoodieFileGroupRecordBuffer: Send + std::fmt::Debug {
     /// return `Ok(None)` (idempotent).
     fn drain_log_only_inserts(&mut self, target_schema: &SchemaRef) -> Result<Option<RecordBatch>>;
 
+    /// Called once the log blocks to merge are known from their headers, before
+    /// any is decoded: which of `candidates` (merge-schema columns the read's
+    /// output does not carry) this buffer will never read from a log data
+    /// block, so the decoder may leave them undecoded and fill them with
+    /// stand-ins. A buffer that answers non-empty must not later need them,
+    /// and fails the read rather than merge with stand-in values. The default
+    /// needs them all.
+    fn log_columns_unneeded(
+        &mut self,
+        blocks: &[crate::file_group::log_file::log_block::LogBlock],
+        candidates: &[String],
+    ) -> Vec<String> {
+        let _ = (blocks, candidates);
+        Vec::new()
+    }
+
     /// Called once the logs are scanned, before the base file is opened:
     /// columns of `merge_schema` this buffer does not need from the base file
     /// to merge it. The reader may leave them unread, filled with nulls (or

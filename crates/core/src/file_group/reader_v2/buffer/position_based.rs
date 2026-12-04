@@ -120,6 +120,10 @@ pub struct PositionBasedFileGroupRecordBuffer {
     /// The vectorized merge's state while it applies (see the module docs);
     /// `None` once the buffer merges through the record map.
     vectorized: Option<VectorizedPositionMerge>,
+    /// Whether the log blocks were decoded without their record key (see
+    /// `log_columns_unneeded`), so a fallback to key-based matching cannot
+    /// re-key what is buffered.
+    log_keys_undecoded: bool,
 }
 
 /// Log blocks kept for the vectorized merge, and the position list built from them.
@@ -313,6 +317,7 @@ impl PositionBasedFileGroupRecordBuffer {
             needs_hybrid_strategy: false,
             hybrid_deletes: HashMap::new(),
             vectorized,
+            log_keys_undecoded: false,
         })
     }
 
@@ -808,6 +813,13 @@ impl PositionBasedFileGroupRecordBuffer {
     fn fallback_to_key_based(&mut self) -> Result<()> {
         if !self.should_use_position {
             return Ok(());
+        }
+        if self.log_keys_undecoded {
+            return Err(CoreError::ReadFileSliceError(
+                "internal: a position-based merge whose log blocks were decoded without their \
+                 record key fell back to key-based matching"
+                    .to_string(),
+            ));
         }
         self.should_use_position = false;
         self.inner.position_filter = None;
@@ -1402,6 +1414,49 @@ impl HoodieFileGroupRecordBuffer for PositionBasedFileGroupRecordBuffer {
                 .collect());
         }
         Ok(Vec::new())
+    }
+
+    fn log_columns_unneeded(&mut self, blocks: &[LogBlock], candidates: &[String]) -> Vec<String> {
+        if !self.should_use_position || self.vectorized.is_none() {
+            return Vec::new();
+        }
+        // Every block this scan merges must carry positions against this base
+        // file, or its arrival would fall back to key-based matching, which
+        // re-keys the buffered records from their key column.
+        let all_positioned = blocks
+            .iter()
+            .filter(|b| b.is_data_block() || b.is_delete_block())
+            .all(|b| {
+                b.base_file_instant_time_of_positions()
+                    .is_some_and(|t| !t.is_empty() && t == self.base_file_instant_time)
+                    && b
+                        .record_positions_header()
+                        .is_some_and(super::record_positions::record_positions_nonempty)
+            });
+        if !all_positioned {
+            return Vec::new();
+        }
+        // Only the `_hoodie_record_key` meta column: the record map still keys a
+        // block it takes over (past the merge budget) by reading this column,
+        // which reads a stand-in null as an empty key. A virtual key's columns
+        // would be rendered, and a null one refused.
+        let key_fields = &self.inner.record_context.record_key_fields;
+        let meta_key = crate::metadata::meta_field::MetaField::RecordKey.as_ref();
+        if key_fields.len() != 1
+            || key_fields[0] != meta_key
+            || self.inner.record_context.encode_single_key_field
+        {
+            return Vec::new();
+        }
+        let ordering = &self.inner.record_context.ordering_field_names;
+        let unneeded: Vec<String> = key_fields
+            .iter()
+            .filter(|k| !ordering.iter().any(|o| o.eq_ignore_ascii_case(k)))
+            .filter(|k| candidates.iter().any(|c| c.eq_ignore_ascii_case(k)))
+            .cloned()
+            .collect();
+        self.log_keys_undecoded = !unneeded.is_empty();
+        unneeded
     }
 
     fn merges_base_by_position(&mut self, merge_schema: &SchemaRef) -> Result<bool> {
@@ -2334,6 +2389,87 @@ mod tests {
         // the merge whose base batches may be read larger.
         assert_eq!(buffer.merges_base_by_position(&schema()).unwrap(), !reads);
         reads
+    }
+
+    /// The record key is left out of the log decode only when every block to
+    /// merge carries non-empty positions against this base file, and a later
+    /// fallback then fails instead of re-keying stand-in keys.
+    #[test]
+    fn log_record_key_is_left_undecoded_only_when_every_block_is_positioned() {
+        let key = vec!["_hoodie_record_key".to_string()];
+        let (update, delete) = fallback_blocks(BASE_INSTANT, false);
+        let mut buffer = build_buffer();
+        assert_eq!(
+            buffer.log_columns_unneeded(&[update.clone(), delete.clone()], &key),
+            key
+        );
+        assert!(buffer.log_keys_undecoded);
+        let err = buffer.fallback_to_key_based().unwrap_err();
+        assert!(err.to_string().contains("without their record key"), "{err}");
+
+        // Not a candidate (the output carries it): nothing is left out.
+        let mut buffer = build_buffer();
+        assert!(buffer.log_columns_unneeded(&[update.clone()], &[]).is_empty());
+        assert!(!buffer.log_keys_undecoded);
+
+        // An empty bitmap, or positions against another base file, would fall back.
+        let empty = data_block_with_positions(&[("k2", 200, 9)], &[], BASE_INSTANT);
+        let (other, _) = fallback_blocks("19990101000000000", false);
+        for blocks in [vec![update.clone(), empty], vec![other, delete.clone()]] {
+            let mut buffer = build_buffer();
+            assert!(buffer.log_columns_unneeded(&blocks, &key).is_empty());
+            assert!(!buffer.log_keys_undecoded);
+        }
+
+        // Not on the vectorized merge.
+        let mut buffer = build_buffer();
+        buffer.vectorized = None;
+        assert!(buffer.log_columns_unneeded(&[update.clone()], &key).is_empty());
+    }
+
+    /// Blocks whose record key is a stand-in merge to the same rows as blocks
+    /// carrying it, through the vectorized merge and through the record map
+    /// the merge budget hands them to.
+    #[test]
+    fn stand_in_record_keys_merge_like_real_ones() {
+        let strip = |block: &mut LogBlock| {
+            if let LogBlockContent::Records(records) = &mut block.content {
+                for batch in records.data_batches.iter_mut() {
+                    let rows = batch.num_rows();
+                    let keys: arrow_array::ArrayRef = Arc::new(StringArray::from_iter_values(
+                        std::iter::repeat_n("", rows),
+                    ));
+                    let mut columns = batch.columns().to_vec();
+                    columns[0] = keys;
+                    *batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+                }
+            }
+        };
+        // The output never carries a stand-in key, so compare the other columns.
+        let values = |rows: Vec<(String, i32, i64)>| {
+            let mut v: Vec<(i32, i64)> = rows.into_iter().map(|(_, c, t)| (c, t)).collect();
+            v.sort();
+            v
+        };
+        let (reference, _) = merge_ten_rows(build_buffer(), fallback_blocks(BASE_INSTANT, false));
+        let reference = values(reference);
+        let (mut update, delete) = fallback_blocks(BASE_INSTANT, false);
+        strip(&mut update);
+        let mut buffer = build_buffer();
+        let key = vec!["_hoodie_record_key".to_string()];
+        assert_eq!(buffer.log_columns_unneeded(&[update.clone(), delete.clone()], &key), key);
+        let (out, buffer) = merge_ten_rows(buffer, (update.clone(), delete.clone()));
+        assert!(buffer.vectorized.is_some());
+        assert_eq!(values(out), reference);
+
+        // Past the budget the kept blocks move to the record map, keyed by position.
+        let mut buffer = build_buffer();
+        buffer.log_columns_unneeded(&[update.clone(), delete.clone()], &key);
+        buffer.vectorized.as_mut().unwrap().budget = 0;
+        let (out, buffer) = merge_ten_rows(buffer, (update, delete));
+        assert!(buffer.vectorized.is_none());
+        assert_eq!(buffer.get_buffer_type(), BufferType::PositionBasedMerge);
+        assert_eq!(values(out), reference);
     }
 
     /// Each case where the vectorized merge does not apply falls back on its own,

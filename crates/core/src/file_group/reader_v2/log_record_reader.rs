@@ -731,7 +731,14 @@ impl BaseHoodieLogRecordReader {
     ) -> Result<()> {
         let budget = crate::storage::reader::stream_window_size(hudi_configs)
             .map_err(crate::error::CoreError::ReadLogFileError)?;
-        let decoder = self.block_decoder();
+        let left = self.log_columns_left_undecoded(ordered);
+        let decoder = match &left {
+            Some(left) => self
+                .block_decoder()
+                .with_projection(self.log_projection_leaving(left))
+                .with_stand_in_columns(Some(left.clone())),
+            None => self.block_decoder(),
+        };
         let windows = Self::plan_content_windows(ordered, budget);
         log::debug!(
             "[Pass3] {} block(s) to merge in {} window(s), budget {budget} bytes",
@@ -959,16 +966,88 @@ impl BaseHoodieLogRecordReader {
         .with_projection(self.log_projection())
     }
 
+    /// Merge-schema columns the Avro log blocks need not decode for this scan,
+    /// or `None` to decode them all. The record key is the candidate: a
+    /// position-based merge matches log records to base rows by the positions
+    /// in each block's header, so the key column is read only by a fallback to
+    /// key-based matching. Left out when the output does not carry it, no
+    /// filter or key predicate may read it, the narrowed decode applies (no
+    /// reader schema), and the record buffer says, from the admitted blocks'
+    /// headers, that it will merge them all by position. The decoder then
+    /// fills the column with stand-ins so the batches keep the merge schema.
+    fn log_columns_left_undecoded(
+        &mut self,
+        blocks: &[LogBlock],
+    ) -> Option<Arc<Vec<arrow_schema::FieldRef>>> {
+        let ctx = &self.reader_context;
+        let handler = &ctx.schema_handler;
+        if handler.reader_schema_json.is_some()
+            || ctx.row_filter_builder.is_some()
+            || ctx.row_group_selector.is_some()
+            || ctx.key_predicate.is_some()
+        {
+            return None;
+        }
+        let required = handler.required_schema.clone()?;
+        let requested = handler.requested_schema.clone()?;
+        let in_output = |name: &str| {
+            requested
+                .fields()
+                .iter()
+                .any(|f| f.name().eq_ignore_ascii_case(name))
+        };
+        let candidates: Vec<arrow_schema::FieldRef> = required
+            .fields()
+            .iter()
+            .filter(|f| !in_output(f.name()))
+            .filter(|f| {
+                f.is_nullable()
+                    || matches!(
+                        f.data_type(),
+                        arrow_schema::DataType::Utf8 | arrow_schema::DataType::LargeUtf8
+                    )
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = candidates.iter().map(|f| f.name().clone()).collect();
+        let unneeded = self.record_buffer.log_columns_unneeded(blocks, &names);
+        let left: Vec<arrow_schema::FieldRef> = candidates
+            .into_iter()
+            .filter(|f| unneeded.iter().any(|u| u.eq_ignore_ascii_case(f.name())))
+            .collect();
+        log::debug!(
+            "[Pass3] log blocks leave {:?} undecoded",
+            left.iter().map(|f| f.name()).collect::<Vec<_>>()
+        );
+        (!left.is_empty()).then(|| Arc::new(left))
+    }
+
     /// The columns a full Avro log block is decoded to when there is no reader
     /// schema: the merge schema, plus the fields that can mark a record deleted,
     /// which a log record may carry outside it. `None` decodes every column.
     fn log_projection(&self) -> Option<Arc<Vec<String>>> {
+        self.log_projection_leaving(&[])
+    }
+
+    /// [`Self::log_projection`] without the columns in `left`.
+    fn log_projection_leaving(
+        &self,
+        left: &[arrow_schema::FieldRef],
+    ) -> Option<Arc<Vec<String>>> {
         let required = self
             .reader_context
             .schema_handler
             .required_schema
             .as_ref()?;
-        let mut columns: Vec<String> = required.fields().iter().map(|f| f.name().clone()).collect();
+        let mut columns: Vec<String> = required
+            .fields()
+            .iter()
+            .filter(|f| !left.iter().any(|l| l.name().eq_ignore_ascii_case(f.name())))
+            .map(|f| f.name().clone())
+            .collect();
         let mut keep = |name: &str| {
             if !columns.iter().any(|c| c.eq_ignore_ascii_case(name)) {
                 columns.push(name.to_string());

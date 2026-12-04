@@ -243,6 +243,9 @@ pub struct Decoder {
     /// Columns a full Avro block is decoded to when no reader schema is set.
     /// See [`Decoder::with_projection`].
     projection: Option<Arc<Vec<String>>>,
+    /// Columns a narrowed Avro block leaves undecoded but the merge schema
+    /// carries, filled in afterwards. See [`Decoder::with_stand_in_columns`].
+    stand_in_columns: Option<Arc<Vec<arrow_schema::FieldRef>>>,
     /// Whether an HFile block's records are decoded into Arrow batches rather
     /// than handed back as key-value pairs. See
     /// [`Decoder::with_hfile_as_records`].
@@ -342,6 +345,19 @@ impl Decoder {
         self
     }
 
+    /// Columns the caller left out of [`Self::with_projection`] although the
+    /// merge schema has them, because the merge does not read them (the record
+    /// key under a position-based merge). A decoded Avro data block missing one
+    /// gets it as nulls, or empty strings for a non-nullable string, so the
+    /// batch keeps the merge schema's shape without decoding the column.
+    pub fn with_stand_in_columns(
+        mut self,
+        stand_in_columns: Option<Arc<Vec<arrow_schema::FieldRef>>>,
+    ) -> Self {
+        self.stand_in_columns = stand_in_columns;
+        self
+    }
+
     pub fn new(hudi_configs: Arc<HudiConfigs>) -> Self {
         Self {
             batch_size: 1024,
@@ -350,6 +366,7 @@ impl Decoder {
             repair_table_schema: None,
             reader_schema_json: None,
             projection: None,
+            stand_in_columns: None,
             hfile_as_records: false,
             key_predicate: None,
         }
@@ -636,15 +653,65 @@ impl Decoder {
             body.resize(len, 0);
             reader.read_exact(&mut body)?;
             if let Some(batch) = decoder.decode(&body)? {
-                batches.push_data_batch(batch);
+                batches.push_data_batch(self.with_stand_ins(batch)?);
             }
         }
         if let Some(batch) = decoder.flush()?
             && batch.num_rows() > 0
         {
-            batches.push_data_batch(batch);
+            batches.push_data_batch(self.with_stand_ins(batch)?);
         }
         Ok(batches)
+    }
+
+    /// `batch` with each stand-in column it lacks appended: nulls when the
+    /// field is nullable, empty strings when it is a non-nullable string.
+    fn with_stand_ins(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        let Some(stand_ins) = self.stand_in_columns.as_deref() else {
+            return Ok(batch);
+        };
+        let schema = batch.schema();
+        let missing: Vec<&arrow_schema::FieldRef> = stand_ins
+            .iter()
+            .filter(|f| {
+                !schema
+                    .fields()
+                    .iter()
+                    .any(|g| g.name().eq_ignore_ascii_case(f.name()))
+            })
+            .collect();
+        if missing.is_empty() {
+            return Ok(batch);
+        }
+        let rows = batch.num_rows();
+        let mut fields: Vec<arrow_schema::FieldRef> = schema.fields().iter().cloned().collect();
+        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+        for field in missing {
+            let column: ArrayRef = if field.is_nullable() {
+                arrow_array::new_null_array(field.data_type(), rows)
+            } else {
+                match field.data_type() {
+                    DataType::Utf8 => Arc::new(arrow_array::StringArray::from_iter_values(
+                        std::iter::repeat_n("", rows),
+                    )),
+                    DataType::LargeUtf8 => {
+                        Arc::new(arrow_array::LargeStringArray::from_iter_values(
+                            std::iter::repeat_n("", rows),
+                        ))
+                    }
+                    other => {
+                        return Err(CoreError::LogBlockError(format!(
+                            "internal: no stand-in for non-nullable column '{}' of type {other}",
+                            field.name()
+                        )));
+                    }
+                }
+            };
+            fields.push(field.clone());
+            columns.push(column);
+        }
+        let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+        Ok(RecordBatch::try_new(schema, columns)?)
     }
 
     fn decode_parquet_record_content(&self, mut reader: impl Read) -> Result<RecordBatches> {
@@ -1103,6 +1170,208 @@ mod tests {
         // A second block with the same writer schema reuses the narrowing.
         let again = narrow.decode_avro_record_content(buf.as_slice(), &header)?;
         assert_eq!(again.data_batches[0].num_columns(), 3);
+        Ok(())
+    }
+
+    fn keyed_avro_block(rows: i64) -> Result<(Vec<u8>, HashMap<BlockMetadataKey, String>)> {
+        let schema_str = r#"{"type":"record","name":"r","fields":[
+            {"name":"_hoodie_record_key","type":["null","string"],"default":null},
+            {"name":"id","type":"long"},
+            {"name":"name","type":["null","string"],"default":null}]}"#;
+        let writer_schema = apache_avro::Schema::parse_str(schema_str)?;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3u32.to_be_bytes());
+        buf.extend_from_slice(&(rows as u32).to_be_bytes());
+        for i in 0..rows {
+            let mut record = AvroRecord::new(&writer_schema).unwrap();
+            record.put(
+                "_hoodie_record_key",
+                AvroValue::Union(1, Box::new(AvroValue::String(format!("key-{i}")))),
+            );
+            record.put("id", i);
+            record.put(
+                "name",
+                AvroValue::Union(1, Box::new(AvroValue::String(format!("n{i}")))),
+            );
+            let body = to_avro_datum(&writer_schema, record)?;
+            buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&body);
+        }
+        Ok((buf, HashMap::from([(BlockMetadataKey::Schema, schema_str.to_string())])))
+    }
+
+    /// A column left out of the projection as a stand-in comes back filled,
+    /// nulls for a nullable field and empty strings for a non-nullable string,
+    /// while the decoded columns match the full decode.
+    #[test]
+    fn stand_in_columns_fill_what_the_narrowed_decode_leaves_out() -> Result<()> {
+        let (buf, header) = keyed_avro_block(4)?;
+        let full = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .decode_avro_record_content(buf.as_slice(), &header)?;
+        let full = &full.data_batches[0];
+        for nullable in [true, false] {
+            let key = Arc::new(Field::new("_hoodie_record_key", DataType::Utf8, nullable));
+            let decoder = Decoder::new(Arc::new(HudiConfigs::empty()))
+                .with_projection(Some(Arc::new(vec!["id".to_string()])))
+                .with_stand_in_columns(Some(Arc::new(vec![key])));
+            let decoded = decoder.decode_avro_record_content(buf.as_slice(), &header)?;
+            let batch = &decoded.data_batches[0];
+            assert_eq!(batch.num_rows(), 4);
+            assert_eq!(batch.num_columns(), 2);
+            assert_eq!(
+                batch.column_by_name("id").unwrap().to_data(),
+                full.column_by_name("id").unwrap().to_data()
+            );
+            let keys = batch.column_by_name("_hoodie_record_key").unwrap();
+            if nullable {
+                assert_eq!(keys.null_count(), 4);
+            } else {
+                let keys = keys.as_any().downcast_ref::<arrow_array::StringArray>().unwrap();
+                assert_eq!(keys.null_count(), 0);
+                assert!(keys.iter().all(|k| k == Some("")));
+            }
+        }
+        Ok(())
+    }
+
+    /// A projection that keeps no field of the block (a count with the key
+    /// left undecoded) still yields one row per record.
+    #[test]
+    fn a_projection_keeping_no_field_still_counts_every_record() -> Result<()> {
+        let (buf, header) = keyed_avro_block(5)?;
+        let key = Arc::new(Field::new("_hoodie_record_key", DataType::Utf8, true));
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_projection(Some(Arc::new(vec!["_hoodie_is_deleted".to_string()])))
+            .with_stand_in_columns(Some(Arc::new(vec![key])));
+        let decoded = decoder.decode_avro_record_content(buf.as_slice(), &header)?;
+        let rows: usize = decoded.data_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 5);
+        for batch in &decoded.data_batches {
+            assert_eq!(batch.num_columns(), 1);
+            assert_eq!(batch.column(0).len(), batch.num_rows());
+        }
+        Ok(())
+    }
+
+    /// Decode cost of real Avro log blocks under several projections. Run with
+    /// `DECODE_BENCH_LOG=<log file> DECODE_BENCH_COLS=a,b,c cargo test --release
+    /// -p hudi-core decode_bench -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn decode_bench() -> Result<()> {
+        use crate::file_group::log_file::reader::LogFileReader;
+        use crate::storage::Storage;
+        use crate::storage::util::parse_uri;
+        use std::time::Instant;
+        let path = std::path::PathBuf::from(std::env::var("DECODE_BENCH_LOG").expect("DECODE_BENCH_LOG"));
+        let cols: Vec<String> = std::env::var("DECODE_BENCH_COLS")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+            .collect();
+        let iters: usize = std::env::var("DECODE_BENCH_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let dir = path.parent().unwrap().to_str().unwrap().to_string();
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        let configs = Arc::new(HudiConfigs::new([(
+            crate::config::table::HudiTableConfig::BasePath.as_ref(),
+            parse_uri(&dir)?.as_str(),
+        )]));
+        let storage = Storage::new(Arc::new(HashMap::new()), configs.clone())?;
+        let mut reader = LogFileReader::new_streaming(configs.clone(), storage, &file).await?;
+        let blocks = reader.read_all_blocks_metadata_only_unbounded().await?;
+        let bytes = std::fs::read(&path)?;
+        let avro: Vec<_> = blocks
+            .iter()
+            .filter(|b| b.block_type == BlockType::AvroData)
+            .filter_map(|b| {
+                let loc = &b.deferred_content.as_ref()?.location;
+                let start = loc.content_position as usize;
+                Some((b, start..start + loc.content_length as usize))
+            })
+            .collect();
+        let key = Arc::new(Field::new("_hoodie_record_key", DataType::Utf8, true));
+        let mut with_key = cols.clone();
+        with_key.push("_hoodie_record_key".to_string());
+        let variants: Vec<(&str, Decoder)> = vec![
+            ("full", Decoder::new(configs.clone())),
+            ("proj+key", Decoder::new(configs.clone()).with_projection(Some(Arc::new(with_key)))),
+            (
+                "proj",
+                Decoder::new(configs.clone())
+                    .with_projection(Some(Arc::new(cols.clone())))
+                    .with_stand_in_columns(Some(Arc::new(vec![key.clone()]))),
+            ),
+            (
+                "none",
+                Decoder::new(configs.clone())
+                    .with_projection(Some(Arc::new(vec!["__none__".to_string()])))
+                    .with_stand_in_columns(Some(Arc::new(vec![key.clone()]))),
+            ),
+        ];
+        let mut records = 0usize;
+        // Framing only: what each record costs before any Avro decode.
+        let t = Instant::now();
+        for _ in 0..iters {
+            records = 0;
+            for (block, range) in &avro {
+                let _ = block;
+                let mut r = std::io::Cursor::new(&bytes[range.clone()]);
+                if block.format_version.has_content_length() {
+                    r.set_position(8);
+                }
+                let mut b4 = [0u8; 4];
+                r.read_exact(&mut b4)?;
+                r.read_exact(&mut b4)?;
+                let n = u32::from_be_bytes(b4);
+                let mut body = Vec::new();
+                let mut framed: Vec<u8> = Vec::new();
+                for _ in 0..n {
+                    r.read_exact(&mut b4)?;
+                    let len = u32::from_be_bytes(b4) as usize;
+                    body.clear();
+                    body.resize(len, 0);
+                    r.read_exact(&mut body)?;
+                    framed.clear();
+                    framed.extend_from_slice(&[0u8; 10]);
+                    framed.extend_from_slice(&body);
+                    std::hint::black_box(&framed);
+                    records += 1;
+                }
+            }
+        }
+        let frame_ns = t.elapsed().as_nanos() as f64 / (iters * records.max(1)) as f64;
+        println!(
+            "DECODE_BENCH file={file} bytes={} avro_blocks={} records={records} cols={cols:?}",
+            bytes.len(),
+            avro.len()
+        );
+        println!("DECODE_BENCH frame_only ns/rec={frame_ns:.1}");
+        for (name, decoder) in &variants {
+            let mut rows = 0usize;
+            let mut cols_out = 0usize;
+            let mut mem = 0usize;
+            let t = Instant::now();
+            for _ in 0..iters {
+                rows = 0;
+                mem = 0;
+                for (block, range) in &avro {
+                    let mut b = (*block).clone();
+                    b.decode_fetched(decoder, Bytes::copy_from_slice(&bytes[range.clone()]))?;
+                    if let LogBlockContent::Records(r) = &b.content {
+                        for batch in &r.data_batches {
+                            rows += batch.num_rows();
+                            cols_out = batch.num_columns();
+                            mem += batch.get_array_memory_size();
+                        }
+                    }
+                }
+            }
+            let ns = t.elapsed().as_nanos() as f64 / (iters * rows.max(1)) as f64;
+            println!(
+                "DECODE_BENCH {name} ns/rec={ns:.1} rows={rows} cols_out={cols_out} batch_mem={mem}"
+            );
+        }
         Ok(())
     }
 

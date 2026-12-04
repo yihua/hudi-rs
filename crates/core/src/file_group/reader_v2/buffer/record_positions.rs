@@ -72,6 +72,15 @@ pub fn decode_record_positions(encoded: &str) -> Result<Vec<u64>> {
     Ok(bitmap.iter().collect())
 }
 
+/// Whether a `RECORD_POSITIONS` header decodes to a bitmap holding at least
+/// one position, without materializing the positions.
+pub fn record_positions_nonempty(encoded: &str) -> bool {
+    let Ok(bytes) = STANDARD.decode(encoded.trim()) else {
+        return false;
+    };
+    RoaringTreemap::deserialize_from(bytes.as_slice()).is_ok_and(|b| !b.is_empty())
+}
+
 /// Borrow the base batch's synthetic row-index column
 /// ([`ROW_INDEX_TEMPORARY_COLUMN_NAME`]) as an `Int64Array`. Each value is the
 /// row's TRUE physical position in the base file. Returns an error if the column
