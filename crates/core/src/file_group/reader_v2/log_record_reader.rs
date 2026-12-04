@@ -423,6 +423,85 @@ pub fn reverse_scan_pass2(pass1: &mut Pass1Result) -> Pass2Result {
     }
 }
 
+/// One planned window's content reads, owned.
+struct WindowRequest {
+    fetcher: crate::storage::reader::LogBlockFetcher,
+    parts: Vec<(usize, std::ops::Range<u64>, Option<bytes::Bytes>)>,
+}
+
+impl WindowRequest {
+    async fn fetch(self) -> Result<HashMap<usize, bytes::Bytes>> {
+        let mut out = HashMap::with_capacity(self.parts.len());
+        // A block alone in its window is one that is large or whose start the
+        // walk kept: read what it lacks, in parallel parts when that is large.
+        if let [(idx, range, _)] = self.parts.as_slice() {
+            let (idx, range) = (*idx, range.clone());
+            let prefix = self.parts.into_iter().next().and_then(|p| p.2);
+            let bytes = self
+                .fetcher
+                .read_content_with_prefix(range.start, range.end - range.start, prefix)
+                .await
+                .map_err(crate::error::CoreError::ReadLogFileError)?;
+            out.insert(idx, bytes);
+            return Ok(out);
+        }
+        let ranges: Vec<std::ops::Range<u64>> =
+            self.parts.iter().map(|(_, r, _)| r.clone()).collect();
+        let bytes = self
+            .fetcher
+            .read_contents(&ranges)
+            .await
+            .map_err(crate::error::CoreError::ReadLogFileError)?;
+        for ((idx, _, _), b) in self.parts.iter().zip(bytes) {
+            out.insert(*idx, b);
+        }
+        Ok(out)
+    }
+}
+
+/// A window fetch started ahead of its merge: on its own task when a Tokio
+/// runtime is present, so it progresses while the merge runs; otherwise run
+/// when awaited. Dropping it aborts the task.
+struct WindowFetch {
+    spawned: Option<tokio::task::JoinHandle<Result<HashMap<usize, bytes::Bytes>>>>,
+    deferred: Option<WindowRequest>,
+}
+
+impl WindowFetch {
+    fn start(request: WindowRequest) -> Self {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => Self {
+                spawned: Some(handle.spawn(request.fetch())),
+                deferred: None,
+            },
+            Err(_) => Self {
+                spawned: None,
+                deferred: Some(request),
+            },
+        }
+    }
+
+    async fn finish(mut self) -> Result<HashMap<usize, bytes::Bytes>> {
+        if let Some(handle) = self.spawned.take() {
+            return handle.await.map_err(|e| {
+                crate::error::CoreError::LogBlockError(format!("log block fetch task failed: {e}"))
+            })?;
+        }
+        match self.deferred.take() {
+            Some(request) => request.fetch().await,
+            None => Ok(HashMap::new()),
+        }
+    }
+}
+
+impl Drop for WindowFetch {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.spawned {
+            handle.abort();
+        }
+    }
+}
+
 // =========================================================================
 // BaseHoodieLogRecordReader
 // =========================================================================
@@ -749,12 +828,22 @@ impl BaseHoodieLogRecordReader {
 
         let mut block_num = 0u64;
         let mut cursor = 0usize;
-        for window in windows {
-            let mut fetched: HashMap<usize, bytes::Bytes> = HashMap::new();
-            profile_add!(
-                self.log_block_fetch_us,
-                Self::fetch_window(ordered, &window, &mut fetched).await
-            )?;
+        // Each window's fetch starts before the previous window is merged, so a
+        // block's GET overlaps the decode and merge of the one before it. At
+        // most one window is in flight beside the one being merged.
+        let mut next = windows
+            .first()
+            .and_then(|w| Self::window_request(ordered, w))
+            .map(WindowFetch::start);
+        for (i, window) in windows.iter().enumerate() {
+            let mut fetched: HashMap<usize, bytes::Bytes> = match next.take() {
+                Some(fetch) => profile_add!(self.log_block_fetch_us, fetch.finish().await)?,
+                None => HashMap::new(),
+            };
+            next = windows
+                .get(i + 1)
+                .and_then(|w| Self::window_request(ordered, w))
+                .map(WindowFetch::start);
             // Merge everything up to and including this window's last block, so
             // blocks with nothing to fetch (command, corrupt, already-decoded)
             // keep their place in the oldest-first order.
@@ -869,52 +958,35 @@ impl BaseHoodieLogRecordReader {
         batch: &[usize],
         out: &mut HashMap<usize, bytes::Bytes>,
     ) -> Result<()> {
-        use crate::file_group::log_file::log_block::DeferredContent;
-
-        // A block alone in its window is one that is large or whose start the
-        // walk kept: read what it lacks, in parallel parts when that is large.
-        if let [idx] = batch {
-            let block = &mut blocks[*idx];
-            let prefix = block.resident_prefix.take();
-            let Some(DeferredContent { fetcher, location }) = block.deferred_content.as_ref()
-            else {
-                return Ok(());
-            };
-            let bytes = fetcher
-                .read_content_with_prefix(
-                    location.content_position,
-                    location.content_length,
-                    prefix,
-                )
-                .await
-                .map_err(crate::error::CoreError::ReadLogFileError)?;
-            out.insert(*idx, bytes);
-            return Ok(());
-        }
-
-        let Some(DeferredContent { fetcher, .. }) = blocks[batch[0]].deferred_content.as_ref()
-        else {
-            return Ok(());
-        };
-        let ranges: Vec<std::ops::Range<u64>> = batch
-            .iter()
-            .map(|idx| {
-                let loc = &blocks[*idx]
-                    .deferred_content
-                    .as_ref()
-                    .expect("filtered above to blocks with deferred content")
-                    .location;
-                loc.content_position..loc.content_position + loc.content_length
-            })
-            .collect();
-        let bytes = fetcher
-            .read_contents(&ranges)
-            .await
-            .map_err(crate::error::CoreError::ReadLogFileError)?;
-        for (idx, b) in batch.iter().zip(bytes) {
-            out.insert(*idx, b);
+        if let Some(request) = Self::window_request(blocks, batch) {
+            out.extend(request.fetch().await?);
         }
         Ok(())
+    }
+
+    /// What fetching `batch` takes, owned, so the fetch can run while earlier
+    /// blocks are merged. Takes the blocks' kept prefixes.
+    fn window_request(blocks: &mut [LogBlock], batch: &[usize]) -> Option<WindowRequest> {
+        use crate::file_group::log_file::log_block::DeferredContent;
+
+        let DeferredContent { fetcher, .. } = blocks[batch.first()?].deferred_content.as_ref()?;
+        let fetcher = fetcher.clone();
+        let mut parts = Vec::with_capacity(batch.len());
+        for idx in batch {
+            let block = &mut blocks[*idx];
+            let prefix = block.resident_prefix.take();
+            let loc = &block
+                .deferred_content
+                .as_ref()
+                .expect("planned windows hold blocks with deferred content")
+                .location;
+            parts.push((
+                *idx,
+                loc.content_position..loc.content_position + loc.content_length,
+                prefix,
+            ));
+        }
+        Some(WindowRequest { fetcher, parts })
     }
 
     /// Which bytes a queued block decodes from, given what the prefetch
