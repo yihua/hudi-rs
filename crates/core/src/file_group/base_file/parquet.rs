@@ -2755,6 +2755,45 @@ mod tests {
             }
         }
 
+        /// A seed serves its row group's chunks, including page ranges inside
+        /// them, without fetching them, and is released once the stream asks
+        /// for bytes outside that row group.
+        #[tokio::test]
+        async fn a_seed_serves_its_row_group_and_is_released_after_it() {
+            let data = parquet_bytes(2);
+            let meta = metadata(&data, false);
+            let rg0: Vec<Range<u64>> = (0..3).map(|c| chunk(meta.metadata(), 0, c)).collect();
+            let rg1: Vec<Range<u64>> = (0..3).map(|c| chunk(meta.metadata(), 1, c)).collect();
+            let seed = SeededRowGroup {
+                file_size: data.len() as u64,
+                span: rg0.iter().map(|r| r.start).min().unwrap()
+                    ..rg0.iter().map(|r| r.end).max().unwrap(),
+                chunks: rg0
+                    .iter()
+                    .map(|r| (r.clone(), data.slice(r.start as usize..r.end as usize)))
+                    .collect(),
+            };
+            let inner = MemReader::new(data.clone());
+            let log = inner.log.clone();
+            let mut reader = prefetching(inner, &meta, vec![0, 1], false).inner.with_seed(Some(seed));
+
+            let inside = rg0[1].start + 1..rg0[1].end - 1;
+            let got = reader
+                .get_byte_ranges(vec![rg0[0].clone(), inside.clone()])
+                .await
+                .unwrap();
+            assert_eq!(got[0], data.slice(rg0[0].start as usize..rg0[0].end as usize));
+            assert_eq!(got[1], data.slice(inside.start as usize..inside.end as usize));
+            assert!(
+                fetched(&log).iter().all(|f| !rg0.iter().any(|c| contains(c, f))),
+                "a seeded range reached the file"
+            );
+            assert!(reader.seed.is_some(), "still on the seeded row group");
+
+            reader.get_byte_ranges(rg1.clone()).await.unwrap();
+            assert!(reader.seed.is_none(), "kept after the stream moved on");
+        }
+
         /// With the page index, a selection asks for page ranges inside each
         /// chunk. Later groups are still fetched as whole chunks, once, and the
         /// page ranges are cut from them.
@@ -3673,5 +3712,140 @@ mod tests {
             .unwrap();
         assert_eq!(counts.gets() - before, 1, "the page index came with it");
         assert!(footer.column_index().is_some() && footer.offset_index().is_some());
+    }
+
+    /// A merging read's seed: [`ParquetBaseFileReader::seed_row_group`]
+    /// fetches the first row group's chunks of the named columns in one
+    /// request, a stream opened from the prefetched footer takes them from the
+    /// seed instead of fetching them, and a seed cut for another file size is
+    /// ignored rather than served.
+    #[tokio::test]
+    async fn test_a_seed_is_read_instead_of_fetched_and_only_for_its_file() {
+        use crate::storage::counting::CountingObjectStore;
+        use arrow_array::{Int64Array, RecordBatch};
+        #[allow(unused_imports)]
+        use object_store::ObjectStore;
+        use object_store::PutPayload;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("v", arrow_schema::DataType::Int64, false),
+        ]));
+        let rows = 2_000i64;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..rows)),
+                Arc::new(Int64Array::from_iter_values((0..rows).map(|i| i * 7))),
+            ],
+        )
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1_000))
+            .set_dictionary_enabled(false)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema, Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file_size = bytes.len() as u64;
+        let memory = object_store::memory::InMemory::new();
+        memory
+            .put(&ObjPath::from("table/s.parquet"), PutPayload::from(bytes))
+            .await
+            .unwrap();
+        let (store, counts) = CountingObjectStore::new(Arc::new(memory));
+        let storage = Storage::new_with_object_store(
+            Url::parse("memory:///table/").unwrap(),
+            store,
+            Arc::new(crate::config::HudiConfigs::empty()),
+        );
+        let reader = ParquetBaseFileReader::new(storage);
+        let (footer, size) = reader
+            .fetch_metadata("s.parquet", Some(file_size))
+            .await
+            .unwrap();
+        assert_eq!(footer.num_row_groups(), 2);
+
+        let read = |seed: Option<SeededRowGroup>| {
+            let reader = &reader;
+            let footer = footer.clone();
+            async move {
+                let stream = reader
+                    .read_stream_with_footer(
+                        "s.parquet",
+                        BaseFileReadOptions::default().with_known_file_size(size),
+                        Box::new(|_| Ok(BaseFileReadOptions::default().with_projection(["v"]))),
+                        footer,
+                        seed,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let batches: Vec<RecordBatch> = stream
+                    .into_stream()
+                    .try_collect()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<Vec<i64>, String>(
+                    batches
+                        .iter()
+                        .flat_map(|b| {
+                            b.column(0)
+                                .as_any()
+                                .downcast_ref::<Int64Array>()
+                                .unwrap()
+                                .values()
+                                .to_vec()
+                        })
+                        .collect(),
+                )
+            }
+        };
+        let expected: Vec<i64> = (0..rows).map(|i| i * 7).collect();
+
+        let before = counts.gets();
+        assert_eq!(read(None).await.unwrap(), expected);
+        let unseeded = counts.gets() - before;
+        assert_eq!(unseeded, 2, "one chunk per row group");
+
+        let before = counts.gets();
+        let seed = reader
+            .seed_row_group("s.parquet", size, &footer, &["v".to_string()])
+            .await
+            .expect("the first row group holds `v`");
+        assert_eq!(counts.gets() - before, 1, "the seed is one request");
+        let v0 = chunk_range(footer.row_group(0).column(1)).unwrap();
+        assert_eq!(
+            seed.chunks.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(),
+            vec![v0.clone()],
+            "only the named column, of the first row group"
+        );
+        let before = counts.gets();
+        assert_eq!(read(Some(seed)).await.unwrap(), expected);
+        assert_eq!(counts.gets() - before, 1, "only the second row group is fetched");
+
+        // A seed whose bytes are wrong and whose size is another file's: served,
+        // it would corrupt the first row group; ignored, the read is exact.
+        let poisoned = |file_size| SeededRowGroup {
+            file_size,
+            span: 0..file_size,
+            chunks: vec![(v0.clone(), Bytes::from(vec![0u8; (v0.end - v0.start) as usize]))],
+        };
+        assert_eq!(read(Some(poisoned(size + 1))).await.unwrap(), expected);
+        assert_ne!(
+            read(Some(poisoned(size))).await,
+            Ok(expected),
+            "a seed for this file is served"
+        );
+
+        assert!(
+            reader
+                .seed_row_group("s.parquet", size, &footer, &["missing".to_string()])
+                .await
+                .is_none(),
+            "no column to fetch, no seed"
+        );
     }
 }
