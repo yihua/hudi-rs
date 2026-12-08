@@ -549,6 +549,9 @@ struct PrefetchingReader<R> {
     /// has asked for one.
     current: Option<usize>,
     prefetched: Vec<PrefetchPart>,
+    /// Chunks fetched before the stream was built; served until the stream
+    /// asks for bytes outside their row group.
+    seed: Option<SeededRowGroup>,
 }
 
 /// One background fetch: full column chunks of one row group.
@@ -563,6 +566,32 @@ enum PrefetchState {
     InFlight(AbortOnDrop<parquet::errors::Result<Vec<bytes::Bytes>>>),
     Ready(Vec<bytes::Bytes>),
     Failed,
+}
+
+/// Column chunks of one row group fetched before the stream over the file is
+/// built, so that a read opened after other work finds its first row group's
+/// bytes already here. See [`ParquetBaseFileReader::seed_row_group`].
+pub(crate) struct SeededRowGroup {
+    /// The size of the file the chunks were cut from. A stream over a file of
+    /// another size (one reopened after its listed size proved stale) was
+    /// opened from another footer and takes no seed.
+    file_size: u64,
+    /// The byte span of the whole row group; a request outside it means the
+    /// stream has moved on and the seed is dropped.
+    span: Range<u64>,
+    /// The fetched chunks' byte ranges, with their bytes.
+    chunks: Vec<(Range<u64>, bytes::Bytes)>,
+}
+
+impl SeededRowGroup {
+    fn slice(&self, range: &Range<u64>) -> Option<bytes::Bytes> {
+        self.chunks
+            .iter()
+            .find(|(chunk, _)| contains(chunk, range))
+            .map(|(chunk, bytes)| {
+                bytes.slice((range.start - chunk.start) as usize..(range.end - chunk.start) as usize)
+            })
+    }
 }
 
 /// The byte range of a column chunk, or `None` for metadata that does not
@@ -633,7 +662,13 @@ where
             columns: BTreeSet::new(),
             current: None,
             prefetched: Vec::new(),
+            seed: None,
         }
+    }
+
+    fn with_seed(mut self, seed: Option<SeededRowGroup>) -> Self {
+        self.seed = seed;
+        self
     }
 
     /// Position in `order` and leaf column of the chunk holding `range`,
@@ -727,6 +762,14 @@ where
         self.observe(&ranges);
 
         let mut out: Vec<Option<bytes::Bytes>> = vec![None; ranges.len()];
+        if let Some(seed) = &self.seed {
+            for (slot, range) in out.iter_mut().zip(&ranges) {
+                *slot = seed.slice(range);
+            }
+            if ranges.iter().any(|r| !contains(&seed.span, r)) {
+                self.seed = None;
+            }
+        }
         for part in &mut self.prefetched {
             if ranges.iter().any(|r| part.covers(r)) {
                 part.resolve().await;
@@ -802,6 +845,7 @@ struct FooterFetch {
 struct OpenedFile {
     reader: ObjectStoreReader,
     metadata: ArrowReaderMetadata,
+    seed: Option<SeededRowGroup>,
 }
 
 /// The builder every read here is driven from: an object-store reader that
@@ -891,6 +935,80 @@ impl ParquetBaseFileReader {
         let mut reader = Self::object_reader(&self.storage, obj_path, file_size, true);
         let metadata = Self::load_footer(&mut reader, self.page_selector.is_some()).await?;
         Ok((metadata, file_size))
+    }
+
+    /// Fetches the column chunks of `columns` in the first row group of the file
+    /// `metadata` describes, for a read that will certainly decode them, so the
+    /// fetch can run alongside other work (a merge's log scan) instead of after
+    /// it. Columns are matched by top-level field name; a nested field brings
+    /// all its leaves. `None` when the file has no rows, no column matches, or
+    /// the fetch fails: the read then fetches the chunks itself as without a
+    /// seed, so a failure here only costs the overlap.
+    ///
+    /// Fetched through the same splitting and counting readers as the stream,
+    /// so its bytes count as data read and large chunks still go out as
+    /// concurrent ranged requests.
+    pub(crate) async fn seed_row_group(
+        &self,
+        relative_path: &str,
+        file_size: u64,
+        metadata: &ParquetMetaData,
+        columns: &[String],
+    ) -> Option<SeededRowGroup> {
+        let row_group = metadata.row_groups().first().filter(|rg| rg.num_rows() > 0)?;
+        let span_start = row_group
+            .columns()
+            .iter()
+            .filter_map(chunk_range)
+            .map(|r| r.start)
+            .min()?;
+        let span_end = row_group
+            .columns()
+            .iter()
+            .filter_map(chunk_range)
+            .map(|r| r.end)
+            .max()?;
+        let ranges: Vec<Range<u64>> = row_group
+            .columns()
+            .iter()
+            .filter(|c| {
+                c.column_path()
+                    .parts()
+                    .first()
+                    .is_some_and(|top| columns.iter().any(|name| name == top))
+            })
+            .filter_map(chunk_range)
+            .collect();
+        if ranges.is_empty() {
+            return None;
+        }
+        let (obj_path, file_size) = self
+            .object_path_knowing(relative_path, Some(file_size))
+            .await
+            .ok()?;
+        let mut reader = CountingReader {
+            inner: SplittingReader::new(
+                Self::object_reader(&self.storage, obj_path.clone(), file_size, false),
+                StoreParts {
+                    store: self.storage.object_store.clone(),
+                    path: obj_path,
+                },
+                self.storage.splits_large_reads(),
+            ),
+            volume: self.storage.read_volume.clone(),
+        };
+        match reader.get_byte_ranges(ranges.clone()).await {
+            Ok(buffers) if buffers.len() == ranges.len() => Some(SeededRowGroup {
+                file_size,
+                span: span_start..span_end,
+                chunks: ranges.into_iter().zip(buffers).collect(),
+            }),
+            Ok(_) => None,
+            Err(e) => {
+                log::debug!("seeding the first row group of '{relative_path}' failed: {e}");
+                None
+            }
+        }
     }
 
     /// The footer `reader` reads, with the page index when `page_index` is set
@@ -998,7 +1116,11 @@ impl ParquetBaseFileReader {
             normalized,
             Self::arrow_reader_options(row_index_column)?,
         )?;
-        Ok(OpenedFile { reader, metadata })
+        Ok(OpenedFile {
+            reader,
+            metadata,
+            seed: None,
+        })
     }
 
     /// The stream builder over an open file, with the read-volume counters
@@ -1017,7 +1139,8 @@ impl ParquetBaseFileReader {
             volume: self.storage.read_volume.clone(),
         };
         let plan = ReadPlanCell::default();
-        let reader = PrefetchingReader::new(reader, file.metadata.metadata().clone(), plan.clone());
+        let reader = PrefetchingReader::new(reader, file.metadata.metadata().clone(), plan.clone())
+            .with_seed(file.seed);
         (
             ParquetRecordBatchStreamBuilder::new_with_metadata(reader, file.metadata),
             plan,
@@ -1439,14 +1562,18 @@ impl ParquetBaseFileReader {
 impl ParquetBaseFileReader {
     /// [`BaseFileReader::read_stream_with_schema`] over a footer fetched
     /// earlier with [`Self::fetch_metadata`], so the open reads none.
+    ///
+    /// `seed` holds column chunks already fetched by [`Self::seed_row_group`],
+    /// which the stream reads instead of fetching them again.
     pub(crate) async fn read_stream_with_footer(
         &self,
         relative_path: &str,
         open_options: BaseFileReadOptions,
         choose: ChooseReadOptions<'_>,
         footer: Arc<ParquetMetaData>,
+        seed: Option<SeededRowGroup>,
     ) -> Result<BaseFileStream> {
-        self.open_and_choose(relative_path, open_options, choose, Some(footer))
+        self.open_and_choose(relative_path, open_options, choose, Some(footer), seed)
             .await
     }
 
@@ -1456,11 +1583,12 @@ impl ParquetBaseFileReader {
         open_options: BaseFileReadOptions,
         choose: ChooseReadOptions<'_>,
         prefetched: Option<Arc<ParquetMetaData>>,
+        seed: Option<SeededRowGroup>,
     ) -> Result<BaseFileStream> {
         // The chosen options decide whether pages are selected, and they come
         // after the open, so a read with a page selector asks for the page
         // index whenever it may want it.
-        let file = self
+        let mut file = self
             .open_with_known_size(
                 relative_path,
                 open_options.row_index_column.as_deref(),
@@ -1472,6 +1600,7 @@ impl ParquetBaseFileReader {
                 prefetched,
             )
             .await?;
+        file.seed = seed.filter(|seed| seed.file_size == file.reader.file_size);
         let schemas = FooterSchemas {
             stream: Self::stream_schema(&file, open_options.row_index_column.as_deref()),
             file: Arc::new(parquet_to_arrow_schema(
@@ -1519,7 +1648,7 @@ impl BaseFileReader for ParquetBaseFileReader {
         open_options: BaseFileReadOptions,
         choose: ChooseReadOptions<'a>,
     ) -> BoxFuture<'a, Result<BaseFileStream>> {
-        Box::pin(self.open_and_choose(relative_path, open_options, choose, None))
+        Box::pin(self.open_and_choose(relative_path, open_options, choose, None, None))
     }
 
     /// Answered from the footer alone: no stream is built, and no read-volume
