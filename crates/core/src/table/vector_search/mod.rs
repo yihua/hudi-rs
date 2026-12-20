@@ -39,7 +39,7 @@ use top_k::TopK;
 
 use crate::Result;
 use crate::error::CoreError;
-use crate::table::{ReadOptions, SliceStreamFuture, Table};
+use crate::table::{ReadOptions, SliceStreamFuture, SnapshotSlice, Table};
 use crate::util::concurrency::{cpu_job_slots, run_cpu_jobs, spawn_aborting};
 
 /// The output column holding each row's distance to its query.
@@ -348,6 +348,7 @@ impl Table {
             queries,
         });
         let slices = self.read_snapshot_slices(&read).await?;
+        let slices = slices.iter().map(SnapshotSlice::open).collect();
         Ok((corpus_schema, search_slices(scan, slices).await?))
     }
 }

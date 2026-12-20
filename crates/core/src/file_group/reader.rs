@@ -65,6 +65,21 @@ use std::str::FromStr;
 use std::sync::Arc;
 use url::Url;
 
+use crate::file_group::base_file::parquet::FooterSlot;
+
+/// A read of a file slice's base file alone that also reports each row's physical position
+/// in the file: see [`FileGroupReader::read_base_file_positions`].
+pub(crate) struct PositionedRead {
+    /// The name of the `Int64` position column, appended after the read's columns.
+    pub(crate) column: String,
+    /// Physical positions of the only rows to read, ascending and distinct, or `None` for
+    /// every row.
+    pub(crate) only: Option<Arc<[u64]>>,
+    /// The base file's footer, shared by the positioned reads of one slice: the first read
+    /// loads it, with its page index, and the later ones open the file with it.
+    pub(crate) footer: FooterSlot,
+}
+
 /// The reader that handles all read operations against a file group.
 #[derive(Clone)]
 pub struct FileGroupReader {
@@ -180,6 +195,14 @@ impl FileGroupReaderBuilder {
         reader.data_schema_override = self.data_schema;
         Ok(reader)
     }
+}
+
+/// Whether a slice is read from its base file alone under `options`, already resolved:
+/// it has no log file, or the read is read-optimized and leaves its log files unread. Every
+/// read path decides this here, so a read that relies on base-file row positions agrees
+/// with the read that returns the rows.
+fn reads_base_file_only(has_log_files: bool, options: &ReadOptions) -> Result<bool> {
+    Ok(!has_log_files || options.is_read_optimized()?)
 }
 
 impl FileGroupReader {
@@ -1163,7 +1186,7 @@ impl FileGroupReader {
             .into_iter()
             .map(|s| s.as_ref().to_string())
             .collect();
-        let base_file_only = log_file_paths.is_empty() || options.is_read_optimized()?;
+        let base_file_only = reads_base_file_only(!log_file_paths.is_empty(), &options)?;
 
         let unmerged = skips_merge(self.merge_type(&options));
         let use_v2 = self.serve_with_version_two(base_file_path, base_file_only || unmerged)?;
@@ -1427,7 +1450,7 @@ impl FileGroupReader {
             .map(|s| s.as_ref().to_owned())
             .collect();
         let (stream, already_projected) =
-            if log_file_paths.is_empty() || options.is_read_optimized()? {
+            if reads_base_file_only(!log_file_paths.is_empty(), &options)? {
                 (
                     reader
                         .read_base_file_stream(
@@ -1435,6 +1458,7 @@ impl FileGroupReader {
                             &options,
                             known_base_file_size,
                             &projected,
+                            None,
                         )
                         .await?,
                     false,
@@ -1568,6 +1592,49 @@ impl FileGroupReader {
         Ok((Box::pin(stream), projected))
     }
 
+    /// Whether `file_slice` is read from its Parquet base file alone with `options`, so that
+    /// a row's physical position in that file names the row the read returns: no log file
+    /// is merged into it, or the read is read-optimized.
+    pub(crate) fn reads_parquet_base_file_alone(
+        &self,
+        file_slice: &FileSlice,
+        options: &ReadOptions,
+    ) -> Result<bool> {
+        let Some(path) = file_slice.base_file_relative_path()? else {
+            return Ok(false);
+        };
+        let format = BaseFileFormatValue::resolve_from_configs(&self.hudi_configs, Some(&path))?;
+        Ok(format == BaseFileFormatValue::Parquet
+            && reads_base_file_only(
+                file_slice.has_log_file(),
+                &self.resolve_read_options(options)?,
+            )?)
+    }
+
+    /// Read a slice that [`Self::reads_parquet_base_file_alone`] as
+    /// [`Self::read_file_slice_stream`] does, with the row positions `read` asks for.
+    pub(crate) async fn read_base_file_positions(
+        &self,
+        file_slice: &FileSlice,
+        options: &ReadOptions,
+        read: &PositionedRead,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let Some(path) = file_slice.base_file_relative_path()? else {
+            return Err(ReadFileSliceError(
+                "a positioned read needs a base file".to_string(),
+            ));
+        };
+        self.refuse_bootstrap_skeleton(&path)?;
+        let known_size = file_slice
+            .base_file
+            .as_ref()
+            .and_then(|f| f.file_metadata.as_ref())
+            .map(|metadata| metadata.size);
+        let options = self.resolve_read_options(options)?;
+        self.read_base_file_stream(&path, &options, known_size, &[], Some(read))
+            .await
+    }
+
     /// Reads a base file as a stream of record batches.
     ///
     /// Supports the following [ReadOptions]:
@@ -1581,6 +1648,7 @@ impl FileGroupReader {
         options: &ReadOptions,
         known_file_size: Option<u64>,
         projected_predicates: &[crate::expr::variant::VariantPredicate],
+        positioned: Option<&PositionedRead>,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let physical_variant = self.variant_scan.projection().map(|(column, _)| column);
         let default_batch_size: usize = self
@@ -1592,6 +1660,16 @@ impl FileGroupReader {
         if let Some(size) = known_file_size {
             read_options = read_options.with_known_file_size(size);
         }
+        let position_field = positioned.map(|read| {
+            Arc::new(arrow_schema::Field::new(
+                &read.column,
+                arrow_schema::DataType::Int64,
+                false,
+            ))
+        });
+        if let Some(field) = &position_field {
+            read_options = read_options.with_row_index_column(field.name());
+        }
 
         if !self.variant_scan.predicates.is_empty() || !projected_predicates.is_empty() {
             let mut pruning = self.variant_scan.predicates.clone();
@@ -1601,7 +1679,10 @@ impl FileGroupReader {
             );
         }
 
-        let final_projection = options.projection.clone();
+        let mut final_projection = options.projection.clone();
+        if let (Some(names), Some(field)) = (final_projection.as_mut(), &position_field) {
+            names.push(field.name().clone());
+        }
         let read_projection = self.read_projection(options)?;
         let hudi_configs = self.hudi_configs.clone();
         let path = relative_path.to_string();
@@ -1611,7 +1692,19 @@ impl FileGroupReader {
         // Validate once on first batch so typoed filter columns surface as errors
         // rather than silent no-ops in `filters_to_row_mask`.
         let validated = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reader = self.reader_for_path(&path)?;
+        let reader = match positioned {
+            Some(read) => {
+                let reader = crate::file_group::base_file::parquet::ParquetBaseFileReader::new(
+                    self.storage.clone(),
+                )
+                .with_footer_slot(read.footer.clone());
+                Arc::new(match read.only.clone() {
+                    Some(positions) => reader.with_positions(positions),
+                    None => reader,
+                })
+            }
+            None => self.reader_for_path(&path)?,
+        };
 
         // What each batch must look like once read: the table's types for the
         // columns this read selected. Without this the streaming path returns the
@@ -1653,7 +1746,14 @@ impl FileGroupReader {
                                 &read_projection,
                                 physical_variant,
                             )
-                            .map(Arc::new);
+                            .map(|target| match &position_field {
+                                Some(field) => {
+                                    let mut fields = target.fields().to_vec();
+                                    fields.push(field.clone());
+                                    Arc::new(arrow_schema::Schema::new(fields))
+                                }
+                                None => Arc::new(target),
+                            });
                         Ok(read_options)
                     }),
                 )
@@ -1927,7 +2027,7 @@ mod tests {
                 TypedVariantPath::new("a", arrow_schema::DataType::Int32)?,
             ));
         let mut stream = reader
-            .read_base_file_stream(&file, &options, None, &[])
+            .read_base_file_stream(&file, &options, None, &[], None)
             .await?;
         let batch = stream.next().await.unwrap()?;
         let schema = batch.schema();

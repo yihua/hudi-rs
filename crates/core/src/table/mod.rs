@@ -54,7 +54,7 @@ use crate::expr::filter::{Filter, validate_fields_against_schemas};
 use crate::expr::variant::VariantScan;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
-use crate::file_group::reader::FileGroupReader;
+use crate::file_group::reader::{FileGroupReader, PositionedRead};
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
 use crate::keygen::is_timestamp_based_keygen;
 use crate::keygen::record_key::configured_record_key_fields;
@@ -90,6 +90,76 @@ pub(crate) type SliceStreamFuture = futures::future::BoxFuture<
     'static,
     Result<futures::stream::BoxStream<'static, Result<RecordBatch>>>,
 >;
+
+/// One file slice of a snapshot read, with the reader and the options that read it.
+pub(crate) struct SnapshotSlice {
+    reader: FileGroupReader,
+    options: ReadOptions,
+    file_slice: FileSlice,
+}
+
+impl SnapshotSlice {
+    /// Open the slice's stream of batches.
+    pub(crate) fn open(&self) -> SliceStreamFuture {
+        use futures::FutureExt;
+        let reader = self.reader.clone();
+        let file_slice = self.file_slice.clone();
+        let options = self.options.clone();
+        async move {
+            // Every await in a small slice's open can resolve without the task ever
+            // suspending (a cached base file's reads complete on the blocking pool before
+            // their first poll), so opening slice after slice could run without the
+            // scheduler once seeing another task. One yield per slice keeps the stream
+            // cooperative on a single-worker runtime whatever the I/O timing.
+            tokio::task::yield_now().await;
+            reader.read_file_slice_stream(&file_slice, &options).await
+        }
+        .boxed()
+    }
+
+    /// Whether a row's physical position in the slice's base file names the row the read
+    /// returns: see [`FileGroupReader::reads_parquet_base_file_alone`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a vector search reads its nearest rows by position with it"
+        )
+    )]
+    pub(crate) fn reads_parquet_base_file_alone(&self) -> Result<bool> {
+        self.reader
+            .reads_parquet_base_file_alone(&self.file_slice, &self.options)
+    }
+
+    /// Open the slice as [`Self::open`] does, reading only the columns `projection` names
+    /// and the row positions `read` asks for. Only for a slice that
+    /// [`Self::reads_parquet_base_file_alone`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a vector search reads its nearest rows by position with it"
+        )
+    )]
+    pub(crate) fn open_positioned(
+        &self,
+        projection: Vec<String>,
+        read: PositionedRead,
+    ) -> SliceStreamFuture {
+        use futures::FutureExt;
+        let reader = self.reader.clone();
+        let file_slice = self.file_slice.clone();
+        let mut options = self.options.clone();
+        options.projection = Some(projection);
+        async move {
+            tokio::task::yield_now().await;
+            reader
+                .read_base_file_positions(&file_slice, &options, &read)
+                .await
+        }
+        .boxed()
+    }
+}
 
 /// A handle to a Hudi table, with the read and write APIs.
 ///
@@ -2420,7 +2490,9 @@ impl Table {
 
         let slices = self
             .read_snapshot_slices_with_variant(options, scan)
-            .await?;
+            .await?
+            .into_iter()
+            .map(|slice| slice.open());
 
         // Chain all file slice streams together, propagating errors to the caller.
         // Sequential, and deliberately so: `.then` awaits each slice's future
@@ -2448,12 +2520,12 @@ impl Table {
         Ok(Box::pin(combined_stream))
     }
 
-    /// One future per file slice of a snapshot read, in read order, each opening the
-    /// slice's stream of batches. The caller decides how many to open at once.
+    /// The file slices of a snapshot read, in read order, each with the reader and options
+    /// that read it. The caller decides how many to open at once.
     pub(crate) async fn read_snapshot_slices(
         &self,
         options: &ReadOptions,
-    ) -> Result<Vec<SliceStreamFuture>> {
+    ) -> Result<Vec<SnapshotSlice>> {
         self.read_snapshot_slices_with_variant(options, VariantScan::default())
             .await
     }
@@ -2462,24 +2534,22 @@ impl Table {
         &self,
         options: &ReadOptions,
         scan: VariantScan,
-    ) -> Result<Vec<SliceStreamFuture>> {
+    ) -> Result<Vec<SnapshotSlice>> {
         self.validate_variant_fields(&scan).await?;
         let prepared = self.prepare_reader_options(options)?;
         match prepared.query_type()? {
-            QueryType::Snapshot => self.snapshot_slice_streams(&prepared, scan).await,
+            QueryType::Snapshot => self.snapshot_slices(&prepared, scan).await,
             QueryType::Incremental => Err(CoreError::Unsupported(
                 "Streaming for incremental queries is not yet supported".to_string(),
             )),
         }
     }
 
-    async fn snapshot_slice_streams(
+    async fn snapshot_slices(
         &self,
         prepared: &ReadOptions,
         scan: VariantScan,
-    ) -> Result<Vec<SliceStreamFuture>> {
-        use futures::FutureExt;
-
+    ) -> Result<Vec<SnapshotSlice>> {
         let Some(timestamp) = prepared.end_timestamp() else {
             return Ok(Vec::new());
         };
@@ -2515,22 +2585,10 @@ impl Table {
 
         Ok(file_slices
             .into_iter()
-            .map(move |file_slice| {
-                let fg_reader = fg_reader.clone();
-                let options = fg_options.clone();
-                async move {
-                    // Every await in a small slice's open can resolve without the
-                    // task ever suspending (a cached base file's reads complete on
-                    // the blocking pool before their first poll), so opening slice
-                    // after slice could run without the scheduler once seeing
-                    // another task. One yield per slice keeps the stream cooperative
-                    // on a single-worker runtime whatever the I/O timing.
-                    tokio::task::yield_now().await;
-                    fg_reader
-                        .read_file_slice_stream(&file_slice, &options)
-                        .await
-                }
-                .boxed()
+            .map(move |file_slice| SnapshotSlice {
+                reader: fg_reader.clone(),
+                options: fg_options.clone(),
+                file_slice,
             })
             .collect())
     }
@@ -2885,6 +2943,228 @@ fn ensure_record_key_list_parsable(hudi_configs: &HudiConfigs, filter: &Filter) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read by position returns the rows a plain read of the slice returns at those
+    /// positions, in the table's schema: on base files of four row groups, whose positions
+    /// run on across groups, and on one written before a column was widened and another
+    /// added, whose rows are cast and null-filled.
+    #[tokio::test]
+    async fn test_positioned_reads_match_plain_reads_across_row_groups_and_schema_changes() {
+        use crate::file_group::base_file::parquet::FooterSlot;
+        use crate::file_group::reader_v2::buffer::record_positions::ROW_INDEX_TEMPORARY_COLUMN_NAME;
+        use arrow::util::pretty::pretty_format_batches;
+        use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray, UInt32Array};
+        use futures::TryStreamExt;
+
+        let rows = |part: &str, widened: bool| {
+            let mut fields = vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("part", DataType::Utf8, false),
+                Field::new("cat", DataType::Int32, false),
+            ];
+            let ids = StringArray::from_iter_values((0..60).map(|i| format!("{part}{i:03}")));
+            let mut columns: Vec<arrow_array::ArrayRef> = vec![
+                Arc::new(ids),
+                Arc::new(StringArray::from_iter_values((0..60).map(|_| part))),
+                Arc::new(Int32Array::from_iter_values(0..60)),
+            ];
+            if widened {
+                fields[2] = Field::new("cat", DataType::Int64, false);
+                columns[2] = Arc::new(Int64Array::from_iter_values(0..60));
+                fields.push(Field::new("extra", DataType::Utf8, true));
+                columns.push(Arc::new(StringArray::from_iter(
+                    (0..60).map(|i| (i % 2 == 0).then(|| format!("x{i}"))),
+                )));
+            }
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+        };
+        // Row groups of 16 rows: the block size over the record size estimate.
+        let create = |uri: &std::path::Path| {
+            Table::create(uri.to_str().unwrap())
+                .with_table_name("positions")
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["part"])
+                .with_metadata_table_enabled(false)
+                .with_option("hoodie.parquet.block.size", "16384")
+        };
+        for evolved in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, later) = (dir.path().join("t"), dir.path().join("later"));
+            let mut table = create(&root).create().await.unwrap();
+            table.append([rows("a", false)]).await.unwrap();
+            if evolved {
+                // The native writer does not evolve a schema: the commit that does is made
+                // on a second table and moved in, which the listing then finds.
+                let mut other = create(&later).create().await.unwrap();
+                other.append([rows("b", true)]).await.unwrap();
+                std::fs::rename(later.join("part=b"), root.join("part=b")).unwrap();
+                let timeline = |t: &std::path::Path| t.join(".hoodie").join("timeline");
+                for entry in std::fs::read_dir(timeline(&later)).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_file() {
+                        let to = timeline(&root).join(entry.file_name());
+                        std::fs::rename(entry.path(), to).unwrap();
+                    }
+                }
+            } else {
+                table.append([rows("b", false)]).await.unwrap();
+            }
+            let table = Table::new(root.to_str().unwrap()).await.unwrap();
+            let schema = table.get_schema().await.unwrap();
+            assert_eq!(schema.field_with_name("extra").is_ok(), evolved);
+            for slice in table
+                .read_snapshot_slices(&ReadOptions::new())
+                .await
+                .unwrap()
+            {
+                let plain: Vec<RecordBatch> =
+                    slice.open().await.unwrap().try_collect().await.unwrap();
+                let plain = arrow::compute::concat_batches(&plain[0].schema(), &plain).unwrap();
+                let wanted = [1_u32, 17, 40, 59];
+                let columns: Vec<String> = plain
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect();
+                let footer = FooterSlot::default();
+                let read = slice.open_positioned(
+                    columns.clone(),
+                    PositionedRead {
+                        column: ROW_INDEX_TEMPORARY_COLUMN_NAME.to_string(),
+                        only: Some(wanted.iter().map(|&p| u64::from(p)).collect()),
+                        footer: footer.clone(),
+                    },
+                );
+                let found: Vec<RecordBatch> = read.await.unwrap().try_collect().await.unwrap();
+                assert_eq!(footer.get().unwrap().num_row_groups(), 4);
+                let found = arrow::compute::concat_batches(&found[0].schema(), &found).unwrap();
+                let expected =
+                    arrow::compute::take_record_batch(&plain, &UInt32Array::from(wanted.to_vec()))
+                        .unwrap();
+                let found = found
+                    .project(&(0..columns.len()).collect::<Vec<_>>())
+                    .unwrap();
+                assert_eq!(
+                    pretty_format_batches(&[found]).unwrap().to_string(),
+                    pretty_format_batches(&[expected]).unwrap().to_string(),
+                    "evolved {evolved}"
+                );
+            }
+        }
+    }
+
+    /// A slice's base file read by position returns the rows at the positions it holds and
+    /// none for a position past its end, each with its position. A read that finds the
+    /// footer an earlier read of the file left, with its offset index, fetches nothing but
+    /// the pages that hold those rows: one request.
+    #[tokio::test]
+    async fn test_positioned_reads_reuse_the_footer_and_read_only_the_rows_asked_for() {
+        use crate::file_group::base_file::parquet::FooterSlot;
+        use crate::file_group::reader_v2::buffer::record_positions::ROW_INDEX_TEMPORARY_COLUMN_NAME;
+        use crate::storage::counting::CountingObjectStore;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        use arrow_array::{RecordBatch, StringArray};
+        use futures::TryStreamExt;
+
+        let rows = 8192_u64;
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("positions")
+            .with_record_key_fields(["id"])
+            // Pages of a write batch each, so one row's page is a small part of a column.
+            .with_option("hoodie.parquet.page.size", "65536")
+            .create()
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("payload", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|i| format!("r{i:05}")),
+                )),
+                Arc::new(StringArray::from_iter_values((0..rows).map(|i| {
+                    (0..8)
+                        .map(|j| format!("{:016x}", (i * 8 + j).wrapping_mul(0x9e3779b97f4a7c15)))
+                        .collect::<String>()
+                }))),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+
+        let (store, counts) =
+            CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+        let table = TableBuilder::from_base_uri(uri)
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        let slices = table
+            .read_snapshot_slices(&ReadOptions::new())
+            .await
+            .unwrap();
+        assert!(slices[0].reads_parquet_base_file_alone().unwrap());
+        let footer = FooterSlot::default();
+        let read = |columns: &[&str], only: Option<Arc<[u64]>>| {
+            slices[0].open_positioned(
+                columns.iter().map(|c| c.to_string()).collect(),
+                PositionedRead {
+                    column: ROW_INDEX_TEMPORARY_COLUMN_NAME.to_string(),
+                    only,
+                    footer: footer.clone(),
+                },
+            )
+        };
+        let all: Vec<RecordBatch> = read(&["id"], None)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let positions: Vec<i64> = all
+            .iter()
+            .flat_map(|b| b.column(1).as_primitive::<Int64Type>().values().to_vec())
+            .collect();
+        assert_eq!(positions, (0..rows as i64).collect::<Vec<_>>());
+        // The offset index finds the pages; the column index, which reads by position
+        // never use, is not kept.
+        assert!(
+            footer
+                .get()
+                .is_some_and(|f| f.offset_index().is_some() && f.column_index().is_none())
+        );
+
+        let before = counts.gets();
+        let found: Vec<RecordBatch> = read(&["id", "payload"], Some(Arc::from([388, 5000, rows])))
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(counts.gets() - before, 1, "the rows' pages, nothing else");
+        let found = arrow::compute::concat_batches(&found[0].schema(), &found).unwrap();
+        let ids: Vec<&str> = found
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .collect();
+        assert_eq!(ids, ["r00388", "r05000"]);
+        assert_eq!(
+            found
+                .column(2)
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec(),
+            [388, 5000]
+        );
+    }
 
     /// Opening a table, planning it through its metadata table and reading it
     /// builds one object store. The store holds the resolved credentials and the

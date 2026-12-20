@@ -517,6 +517,40 @@ fn rows_selected_per_row_group(
         .collect()
 }
 
+/// The selection of the rows at `positions`, ascending physical positions in the file, over
+/// the row groups `read_order` reads, in that order. A position in a row group not read
+/// selects nothing.
+fn select_positions(
+    metadata: &ParquetMetaData,
+    read_order: &[usize],
+    positions: &[u64],
+) -> RowSelection {
+    let groups = metadata.row_groups();
+    let mut starts = Vec::with_capacity(groups.len());
+    let mut start = 0_u64;
+    for group in groups {
+        starts.push(start);
+        start += group.num_rows().max(0) as u64;
+    }
+    let mut ranges = Vec::new();
+    let mut offset = 0_usize;
+    for &rg in read_order {
+        let Some(group) = groups.get(rg) else {
+            continue;
+        };
+        let rows = group.num_rows().max(0) as u64;
+        let (first, end) = (starts[rg], starts[rg] + rows);
+        let from = positions.partition_point(|&p| p < first);
+        let to = positions.partition_point(|&p| p < end);
+        ranges.extend(positions[from..to].iter().map(|&p| {
+            let row = offset + (p - first) as usize;
+            row..row + 1
+        }));
+        offset += rows as usize;
+    }
+    RowSelection::from_consecutive_ranges(ranges.into_iter(), offset)
+}
+
 /// `AsyncFileReader` wrapper that fetches the next row group's column chunks
 /// while the current one decodes.
 ///
@@ -840,6 +874,9 @@ where
 struct FooterFetch {
     hint: bool,
     page_index: bool,
+    /// With `page_index`, whether the column index is loaded too: a page
+    /// selection needs it, a read of positions needs the offset index only.
+    column_index: bool,
 }
 
 /// A file whose footer is open, before a stream is built over it.
@@ -869,14 +906,41 @@ pub struct ParquetBaseFileReader {
     /// safety obligation, so every gate that withdraws row-group pruning from a
     /// read withdraws page pruning with it.
     page_selector: Option<PageSelector>,
+    /// Physical positions of the only rows to read, ascending and distinct.
+    ///
+    /// On the reader for the reason [`Self::page_selector`] is.
+    positions: Option<Arc<[u64]>>,
+    /// The file's footer, with its page index: taken from here when an earlier read of the
+    /// file left it, and left here by a read that loads it.
+    footer: Option<FooterSlot>,
 }
+
+/// A base file's footer with its page index, shared by the reads of one file so that
+/// only the first loads it.
+pub(crate) type FooterSlot = Arc<OnceLock<Arc<ParquetMetaData>>>;
 
 impl ParquetBaseFileReader {
     pub fn new(storage: Arc<Storage>) -> Self {
         Self {
             storage,
             page_selector: None,
+            positions: None,
+            footer: None,
         }
+    }
+
+    /// Read only the rows at `positions`, ascending and distinct physical positions in the
+    /// file, fetching only the pages that hold them when the file has a page index.
+    pub(crate) fn with_positions(mut self, positions: Arc<[u64]>) -> Self {
+        self.positions = Some(positions);
+        self
+    }
+
+    /// Open the file with the footer `slot` holds, or load it with its page index and leave
+    /// it in `slot`. See [`Self::footer`].
+    pub(crate) fn with_footer_slot(mut self, slot: FooterSlot) -> Self {
+        self.footer = Some(slot);
+        self
     }
 
     /// Prune the pages of the row groups a read keeps with `selector`. See
@@ -884,6 +948,29 @@ impl ParquetBaseFileReader {
     pub(crate) fn with_page_selector(mut self, selector: PageSelector) -> Self {
         self.page_selector = Some(selector);
         self
+    }
+
+    /// How a read that may select pages fetches its footer: with the hint, and
+    /// with the page index when it selects pages, reads positions, or keeps the
+    /// footer for a read of positions, the column index only for a selection.
+    fn footer_fetch(&self, selects_pages: bool) -> FooterFetch {
+        FooterFetch {
+            hint: true,
+            page_index: selects_pages || self.positions.is_some() || self.footer.is_some(),
+            column_index: selects_pages,
+        }
+    }
+
+    /// The footer an earlier read of the file left: see [`Self::footer`].
+    fn kept_footer(&self) -> Option<Arc<ParquetMetaData>> {
+        self.footer.as_ref()?.get().cloned()
+    }
+
+    /// Leave `file`'s footer for later reads of it: see [`Self::footer`].
+    fn keep_footer(&self, file: &OpenedFile) {
+        if let Some(slot) = &self.footer {
+            let _ = slot.set(file.metadata.metadata().clone());
+        }
     }
 
     /// Whether a read with `options` selects pages: see [`Self::page_selector`].
@@ -934,7 +1021,13 @@ impl ParquetBaseFileReader {
             .object_path_knowing(relative_path, known_file_size)
             .await?;
         let mut reader = Self::object_reader(&self.storage, obj_path, file_size, true);
-        let metadata = Self::load_footer(&mut reader, self.page_selector.is_some()).await?;
+        let selects_pages = self.page_selector.is_some();
+        let footer = FooterFetch {
+            hint: true,
+            page_index: selects_pages,
+            column_index: selects_pages,
+        };
+        let metadata = Self::load_footer(&mut reader, footer).await?;
         Ok((metadata, file_size))
     }
 
@@ -1037,13 +1130,18 @@ impl ParquetBaseFileReader {
     /// so the read goes unpruned rather than failing.
     async fn load_footer(
         reader: &mut ObjectStoreReader,
-        page_index: bool,
+        footer: FooterFetch,
     ) -> Result<Arc<ParquetMetaData>> {
-        if !page_index || reader.footer_size_hint.is_none() {
+        if !footer.page_index || reader.footer_size_hint.is_none() {
             return Ok(reader.get_metadata(None).await?);
         }
-        let with_index =
-            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+        let with_index = ArrowReaderOptions::new()
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .with_column_index_policy(if footer.column_index {
+                PageIndexPolicy::Optional
+            } else {
+                PageIndexPolicy::Skip
+            });
         match reader.get_metadata(Some(&with_index)).await {
             Ok(metadata) => Ok(metadata),
             Err(e) => {
@@ -1101,6 +1199,7 @@ impl ParquetBaseFileReader {
                 FooterFetch {
                     hint: footer_hint,
                     page_index: false,
+                    column_index: false,
                 },
                 prefetched,
             )
@@ -1124,7 +1223,7 @@ impl ParquetBaseFileReader {
         // back unchanged.
         let normalized = match prefetched {
             Some(metadata) => normalize_parquet_metadata(metadata),
-            None => Self::load_footer(&mut reader, footer.page_index).await?,
+            None => Self::load_footer(&mut reader, footer).await?,
         };
         let metadata = ArrowReaderMetadata::try_new(
             normalized,
@@ -1162,25 +1261,31 @@ impl ParquetBaseFileReader {
     }
 
     /// The footer of `file` with its page index loaded, when the file has one
-    /// and the footer does not carry it already.
+    /// and the footer does not carry it already: the offset index, and with
+    /// `column_index` the column index too, which a page selection needs and a
+    /// read of positions does not.
     ///
     /// A footer fetched with the hint carries its page index already (see
     /// [`Self::load_footer`]) and costs nothing here. One read by its length,
     /// or one whose page index failed to load with it, fetches the page index
-    /// here, once the row-group selector has kept some row group. Fetched like
-    /// the footer, outside the read-volume counters, which count data pages
-    /// only.
+    /// here, in one request. Fetched like the footer, outside the read-volume
+    /// counters, which count data pages only.
     async fn with_page_index(
-        &self,
         file: &OpenedFile,
         row_index_column: Option<&str>,
+        column_index: bool,
     ) -> Result<ArrowReaderMetadata> {
         let footer = file.metadata.metadata();
-        if footer.column_index().is_some() && footer.offset_index().is_some() {
+        if footer.offset_index().is_some() && (!column_index || footer.column_index().is_some()) {
             return Ok(file.metadata.clone());
         }
         let mut loader = ParquetMetaDataReader::new_with_metadata(footer.as_ref().clone())
-            .with_page_index_policy(PageIndexPolicy::Optional);
+            .with_offset_index_policy(PageIndexPolicy::Optional)
+            .with_column_index_policy(if column_index {
+                PageIndexPolicy::Optional
+            } else {
+                PageIndexPolicy::Skip
+            });
         loader
             .load_page_index(UncountedStoreFetch {
                 store: &file.reader.store,
@@ -1269,6 +1374,7 @@ impl ParquetBaseFileReader {
         let (file, rows) = self
             .select_pages(file, row_groups.as_deref(), options)
             .await;
+        let file = self.with_offset_index_for_positions(file, options).await;
         let (builder, plan) = self.builder_for(file);
         let builder = self.apply_options(builder, options, &plan, row_groups, rows)?;
         let full_schema = builder.schema().clone();
@@ -1355,10 +1461,7 @@ impl ParquetBaseFileReader {
         let Some(row_groups) = row_groups.filter(|row_groups| !row_groups.is_empty()) else {
             return (file, None);
         };
-        match self
-            .with_page_index(&file, options.row_index_column.as_deref())
-            .await
-        {
+        match Self::with_page_index(&file, options.row_index_column.as_deref(), true).await {
             Ok(metadata) => {
                 let rows = select(metadata.metadata(), row_groups);
                 (OpenedFile { metadata, ..file }, rows)
@@ -1371,6 +1474,34 @@ impl ParquetBaseFileReader {
                 (file, None)
             }
         }
+    }
+
+    /// The file with its page index loaded when the read is of [`Self::positions`], so the
+    /// stream fetches only the pages holding them, or when it keeps its footer for a later
+    /// read of positions, which then fetches nothing but those pages. A page index that
+    /// cannot be loaded leaves a read of positions fetching whole column chunks.
+    async fn with_offset_index_for_positions(
+        &self,
+        file: OpenedFile,
+        options: &BaseFileReadOptions,
+    ) -> OpenedFile {
+        if self.positions.is_none() && self.footer.is_none() {
+            return file;
+        }
+        // Positions are found with the offset index alone.
+        let file =
+            match Self::with_page_index(&file, options.row_index_column.as_deref(), false).await {
+                Ok(metadata) => OpenedFile { metadata, ..file },
+                Err(e) => {
+                    log::debug!(
+                        "loading the page index of '{}' failed ({e}); reading whole column chunks",
+                        file.reader.path
+                    );
+                    file
+                }
+            };
+        self.keep_footer(&file);
+        file
     }
 
     fn apply_options(
@@ -1440,6 +1571,13 @@ impl ParquetBaseFileReader {
                 .read_volume
                 .add_rows_skipped_by_page_index(rows.skipped_row_count() as u64);
         }
+        let rows = match &self.positions {
+            Some(positions) => {
+                let at = select_positions(builder.metadata(), &read_order, positions);
+                Some(rows.map_or_else(|| at.clone(), |rows| rows.intersection(&at)))
+            }
+            None => rows,
+        };
 
         // Built here rather than by the caller because the predicate has to be
         // resolved against the file's own schema, which only exists once the
@@ -1554,6 +1692,7 @@ impl ParquetBaseFileReader {
                 FooterFetch {
                     hint: false,
                     page_index: false,
+                    column_index: false,
                 },
                 None,
             )
@@ -1635,11 +1774,8 @@ impl ParquetBaseFileReader {
                 relative_path,
                 open_options.row_index_column.as_deref(),
                 open_options.known_file_size,
-                FooterFetch {
-                    hint: true,
-                    page_index: self.page_selector.is_some(),
-                },
-                prefetched,
+                self.footer_fetch(self.page_selector.is_some()),
+                prefetched.or_else(|| self.kept_footer()),
             )
             .await?;
         file.seed = seed.filter(|seed| seed.file_size == file.reader.file_size);
@@ -1671,11 +1807,8 @@ impl BaseFileReader for ParquetBaseFileReader {
                     relative_path,
                     options.row_index_column.as_deref(),
                     options.known_file_size,
-                    FooterFetch {
-                        hint: true,
-                        page_index: self.selects_pages(&options),
-                    },
-                    None,
+                    self.footer_fetch(self.selects_pages(&options)),
+                    self.kept_footer(),
                 )
                 .await?;
             self.stream_from_file(file, &options).await
@@ -2280,6 +2413,66 @@ mod tests {
             .try_extension_type::<VariantType>()
             .unwrap();
         assert!(VariantArray::try_new(batch.column_by_name("var").unwrap()).is_ok());
+    }
+
+    /// Positions select rows of the row groups read, in read order: a position in a group
+    /// left out selects nothing, and positions past the first group shift by the rows of the
+    /// groups read before theirs, not by the groups' places in the file.
+    #[test]
+    fn select_positions_counts_rows_in_read_order_across_row_groups() {
+        use arrow_array::Int64Array;
+        use parquet::file::metadata::ParquetMetaDataReader;
+        use parquet::file::properties::WriterProperties;
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(4))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let data = Bytes::from(writer.into_inner().unwrap());
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&data)
+            .unwrap();
+        let groups: Vec<i64> = metadata.row_groups().iter().map(|g| g.num_rows()).collect();
+        assert_eq!(groups, [4, 4, 2]);
+
+        let selected = |read_order: &[usize], positions: &[u64]| -> Vec<RowSelector> {
+            select_positions(&metadata, read_order, positions).into()
+        };
+        // Groups 0 and 2 read, 6 rows: positions 1 and 3 are rows 1 and 3, 9 is row 5,
+        // and 5, in group 1, selects nothing.
+        assert_eq!(
+            selected(&[0, 2], &[1, 3, 5, 9]),
+            [
+                RowSelector::skip(1),
+                RowSelector::select(1),
+                RowSelector::skip(1),
+                RowSelector::select(1),
+                RowSelector::skip(1),
+                RowSelector::select(1),
+            ]
+        );
+        // Group 2 read first: position 9 is row 1, and group 0's positions follow its 2 rows.
+        assert_eq!(
+            selected(&[2, 0], &[1, 9]),
+            [
+                RowSelector::skip(1),
+                RowSelector::select(1),
+                RowSelector::skip(1),
+                RowSelector::select(1),
+                RowSelector::skip(2),
+            ]
+        );
     }
 
     mod prefetch {
