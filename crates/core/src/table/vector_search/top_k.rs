@@ -19,22 +19,28 @@
 //! The nearest rows to one query, kept in bounded memory across the batches of a scan.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use arrow::compute::{concat_batches, take_record_batch};
-use arrow_array::{ArrayRef, Float64Array, RecordBatch, UInt32Array};
-use arrow_schema::SchemaRef;
+use arrow_array::{RecordBatch, UInt32Array};
 
 use super::distance::compare;
 use crate::Result;
 
-/// The `k` nearest rows seen so far for one query, nearest first. On equal distances the
-/// row read first stays ahead.
+/// The `k` nearest rows seen so far for one query, nearest first, each with the index of
+/// the file slice it was read from. On equal distances the row read first stays ahead.
 #[derive(Default)]
 pub(super) struct TopK {
     k: usize,
     rows: Option<RecordBatch>,
     distances: Vec<f64>,
+    slices: Vec<u32>,
+}
+
+/// The rows a [`TopK`] kept, nearest first, with their distances and slice indexes.
+pub(super) struct Kept {
+    pub(super) rows: Option<RecordBatch>,
+    pub(super) distances: Vec<f64>,
+    pub(super) slices: Vec<u32>,
 }
 
 impl TopK {
@@ -43,6 +49,7 @@ impl TopK {
             k,
             rows: None,
             distances: Vec::new(),
+            slices: Vec::new(),
         }
     }
 
@@ -53,29 +60,55 @@ impl TopK {
             return Ok(());
         };
         let distances: Vec<Option<f64>> = other.distances.into_iter().map(Some).collect();
-        self.offer(&rows, &distances, None)
+        let slices = other.slices;
+        self.keep(&rows, &distances, None, |row| slices[row])
     }
 
-    /// The number of rows kept.
-    pub(super) fn kept(&self) -> usize {
-        self.distances.len()
+    /// The rows kept, nearest first, or `None` before any was.
+    pub(super) fn rows(&self) -> Option<&RecordBatch> {
+        self.rows.as_ref()
     }
 
-    /// The bytes the kept rows and their distances hold.
+    /// The bytes the kept rows, their distances and their slice indexes hold.
     pub(super) fn memory_size(&self) -> usize {
         self.rows
             .as_ref()
             .map_or(0, RecordBatch::get_array_memory_size)
             + self.distances.len() * std::mem::size_of::<f64>()
+            + self.slices.len() * std::mem::size_of::<u32>()
     }
 
-    /// Keep the rows of `batch` that are among the `k` nearest so far. `distances` holds
-    /// each row's distance, `None` for a null vector.
+    /// The slice index of each row kept.
+    pub(super) fn slices(&self) -> &[u32] {
+        &self.slices
+    }
+
+    pub(super) fn into_kept(self) -> Kept {
+        Kept {
+            rows: self.rows,
+            distances: self.distances,
+            slices: self.slices,
+        }
+    }
+
+    /// Keep the rows of `batch`, read from the slice at `slice`, that are among the `k`
+    /// nearest so far. `distances` holds each row's distance, `None` for a null vector.
     pub(super) fn offer(
         &mut self,
         batch: &RecordBatch,
         distances: &[Option<f64>],
         max_distance: Option<f64>,
+        slice: u32,
+    ) -> Result<()> {
+        self.keep(batch, distances, max_distance, |_| slice)
+    }
+
+    fn keep(
+        &mut self,
+        batch: &RecordBatch,
+        distances: &[Option<f64>],
+        max_distance: Option<f64>,
+        slice_of: impl Fn(usize) -> u32,
     ) -> Result<()> {
         let worst = (self.distances.len() == self.k)
             .then(|| self.distances.last().copied())
@@ -114,10 +147,11 @@ impl TopK {
             let take_kept = j == candidates.len()
                 || (i < kept && compare(self.distances[i], candidates[j].0) != Ordering::Greater);
             if take_kept {
-                merged.push((self.distances[i], i));
+                merged.push((self.distances[i], i, self.slices[i]));
                 i += 1;
             } else {
-                merged.push((candidates[j].0, kept + j));
+                let (distance, row) = candidates[j];
+                merged.push((distance, kept + j, slice_of(row)));
                 j += 1;
             }
         }
@@ -131,32 +165,18 @@ impl TopK {
         };
         self.rows = Some(take_record_batch(
             &combined,
-            &UInt32Array::from_iter_values(merged.iter().map(|(_, index)| *index as u32)),
+            &UInt32Array::from_iter_values(merged.iter().map(|(_, index, _)| *index as u32)),
         )?);
-        self.distances = merged.into_iter().map(|(distance, _)| distance).collect();
+        self.distances = merged.iter().map(|(distance, _, _)| *distance).collect();
+        self.slices = merged.into_iter().map(|(_, _, slice)| slice).collect();
         Ok(())
-    }
-
-    /// The kept rows in `schema`: the corpus columns, `extra`, then the distance.
-    pub(super) fn into_batch(
-        self,
-        corpus_schema: &SchemaRef,
-        schema: SchemaRef,
-        extra: &[ArrayRef],
-    ) -> Result<RecordBatch> {
-        let rows = match self.rows {
-            Some(rows) => rows,
-            None => RecordBatch::new_empty(corpus_schema.clone()),
-        };
-        let mut columns = rows.columns().to_vec();
-        columns.extend(extra.iter().cloned());
-        columns.push(Arc::new(Float64Array::from(self.distances)));
-        Ok(RecordBatch::try_new(schema, columns)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use arrow_array::Int64Array;
     use arrow_array::cast::AsArray;
@@ -216,7 +236,7 @@ mod tests {
                 )
                 .unwrap();
                 next_row += rows as i64;
-                top.offer(&batch, &distances, max_distance).unwrap();
+                top.offer(&batch, &distances, max_distance, 0).unwrap();
                 let kept = top.rows.as_ref().map_or(0, RecordBatch::num_rows);
                 assert!(kept <= k && kept == top.distances.len());
             }
@@ -245,13 +265,15 @@ mod tests {
     #[test]
     fn test_merge_keeps_read_order_on_ties() {
         let schema = Arc::new(Schema::new(vec![Field::new("row", DataType::Int64, false)]));
+        // Each part is one slice, indexed by its first row.
         let part = |rows: Vec<i64>, distances: Vec<f64>| {
+            let slice = rows[0] as u32;
             let batch =
                 RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(rows))])
                     .unwrap();
             let mut top = TopK::new(3);
             let distances: Vec<Option<f64>> = distances.into_iter().map(Some).collect();
-            top.offer(&batch, &distances, None).unwrap();
+            top.offer(&batch, &distances, None, slice).unwrap();
             top
         };
         let mut merged = part(vec![0, 1, 2], vec![2.0, 1.0, f64::NAN]);
@@ -264,5 +286,6 @@ mod tests {
             .as_primitive::<arrow_array::types::Int64Type>();
         assert_eq!(ids.values().to_vec(), [4, 1, 3]);
         assert_eq!(merged.distances, [0.5, 1.0, 1.0]);
+        assert_eq!(merged.slices, [3, 0, 3]);
     }
 }

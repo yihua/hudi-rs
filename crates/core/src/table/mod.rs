@@ -119,28 +119,29 @@ impl SnapshotSlice {
 
     /// Whether a row's physical position in the slice's base file names the row the read
     /// returns: see [`FileGroupReader::reads_parquet_base_file_alone`].
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a vector search reads its nearest rows by position with it"
-        )
-    )]
     pub(crate) fn reads_parquet_base_file_alone(&self) -> Result<bool> {
         self.reader
             .reads_parquet_base_file_alone(&self.file_slice, &self.options)
     }
 
+    /// The bytes of the slice's base file beside a column of `column_bytes` a row: its size
+    /// less that column's share of its estimated row count. `None` without a base file or a
+    /// row count estimate.
+    pub(crate) fn base_file_bytes_beside(&self, column_bytes: u64) -> Option<u64> {
+        let metadata = self.file_slice.base_file.as_ref()?.file_metadata.as_ref()?;
+        let rows = u64::try_from(metadata.num_records)
+            .ok()
+            .filter(|r| *r > 0)?;
+        Some(
+            metadata
+                .size
+                .saturating_sub(rows.saturating_mul(column_bytes)),
+        )
+    }
+
     /// Open the slice as [`Self::open`] does, reading only the columns `projection` names
     /// and the row positions `read` asks for. Only for a slice that
     /// [`Self::reads_parquet_base_file_alone`].
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a vector search reads its nearest rows by position with it"
-        )
-    )]
     pub(crate) fn open_positioned(
         &self,
         projection: Vec<String>,
