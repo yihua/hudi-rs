@@ -166,7 +166,6 @@ jobs:
   smoke:
     if: false
     needs: [ build-mac, build-windows, build-manylinux ]
-    if: always()
     strategy:
       fail-fast: false
       matrix:
