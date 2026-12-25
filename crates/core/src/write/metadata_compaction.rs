@@ -1810,6 +1810,7 @@ mod tests {
                     &table.storage,
                     timeline,
                     &format!("{timeline}/history"),
+                    None,
                     keep,
                     keep,
                 )
