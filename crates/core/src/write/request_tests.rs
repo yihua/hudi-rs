@@ -1353,6 +1353,9 @@ async fn test_archival_deletes_fencing_files_in_one_stream() {
         assert!(in_order.is_sorted_by_key(|r| r.path.clone()), "{ctx}");
         assert_eq!(serial_round_trips(&deletes), 1 + archived, "{ctx}");
         assert_eq!(serial_round_trips(&requests), round_trips, "{ctx}");
+    }
+}
+
 /// A write reads each pending clustering plan once, on top of what it reads
 /// with none pending. The same upsert of an unplanned file group runs on a
 /// table Spark scheduled a clustering on, with and without its plan.
