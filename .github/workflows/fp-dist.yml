@@ -1,0 +1,200 @@
+name: Release wheel profile measurement
+
+on:
+  push:
+    branches:
+      - 'fp/**'
+
+jobs:
+  lock:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo generate-lockfile && mkdir lock && cp Cargo.lock lock/
+      - uses: actions/upload-artifact@v4
+        with: { name: lock, path: lock/Cargo.lock }
+
+  build-mac:
+    needs: lock
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ x86_64-apple-darwin, aarch64-apple-darwin ]
+        profile: [ release, dist ]
+    runs-on: macos-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: lock, path: lock }
+      - run: cp lock/Cargo.lock Cargo.lock
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install protobuf compiler
+        run: brew install protobuf
+      - name: Start memory sampler
+        run: |
+          pip install -q psutil
+          nohup python .github/fp/memwatch.py "$RUNNER_TEMP/mem.json" > /dev/null 2>&1 &
+          echo "T0=$(date +%s)" >> "$GITHUB_ENV"
+          echo "D0=$(df -Pk . | awk 'NR==2{print $3}')" >> "$GITHUB_ENV"
+          sysctl -n hw.ncpu hw.memsize
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target == 'x86_64-apple-darwin' && '10.13' || '11.0' }}
+        with:
+          target: ${{ matrix.target }}
+          command: build
+          args: --profile ${{ matrix.profile }} --strip -m python/Cargo.toml --out dist
+      - name: Report
+        if: always()
+        run: .github/fp/report.sh mac-${{ matrix.target }}-${{ matrix.profile }} "$T0" "$(date +%s)" "$D0"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: res-mac-${{ matrix.target }}-${{ matrix.profile }}
+          path: |
+            out/
+            dist/
+
+  build-windows:
+    needs: lock
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [ release, dist ]
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: lock, path: lock }
+      - run: cp lock/Cargo.lock Cargo.lock
+        shell: bash
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install protobuf compiler
+        run: choco install protoc --yes
+      - name: Start memory sampler
+        shell: pwsh
+        run: |
+          pip install -q psutil
+          Start-Process -FilePath python -ArgumentList '.github/fp/memwatch.py', "$env:RUNNER_TEMP\mem.json" -WindowStyle Hidden
+          Get-CimInstance Win32_ComputerSystem | Select-Object NumberOfLogicalProcessors, TotalPhysicalMemory
+      - name: Mark start
+        shell: bash
+        run: |
+          echo "T0=$(date +%s)" >> "$GITHUB_ENV"
+          echo "D0=$(df -Pk . | awk 'NR==2{print $3}')" >> "$GITHUB_ENV"
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-pc-windows-msvc
+          command: build
+          args: --profile ${{ matrix.profile }} --strip -m python/Cargo.toml --out dist
+      - name: Report
+        if: always()
+        shell: bash
+        run: .github/fp/report.sh windows-${{ matrix.profile }} "$T0" "$(date +%s)" "$D0"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: res-windows-${{ matrix.profile }}
+          path: |
+            out/
+            dist/
+
+  build-manylinux:
+    needs: lock
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ ubuntu-24.04, ubuntu-22.04-arm ]
+        profile: [ release, dist ]
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: lock, path: lock }
+      - run: cp lock/Cargo.lock Cargo.lock
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Start memory sampler
+        run: |
+          pip install -q psutil
+          nohup python .github/fp/memwatch.py "$RUNNER_TEMP/mem.json" > /dev/null 2>&1 &
+          echo "T0=$(date +%s)" >> "$GITHUB_ENV"
+          echo "D0=$(df -Pk . | awk 'NR==2{print $3}')" >> "$GITHUB_ENV"
+          nproc; free -g
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          command: build
+          args: --profile ${{ matrix.profile }} --strip -m python/Cargo.toml --out dist
+          manylinux: '2014'
+          before-script-linux: |
+            source .github/scripts/manylinux-build-deps.sh
+      - name: Report
+        if: always()
+        run: sudo chown -R "$(id -u)" dist target 2>/dev/null; .github/fp/report.sh linux-${{ matrix.target }}-${{ matrix.profile }} "$T0" "$(date +%s)" "$D0"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: res-linux-${{ matrix.target }}-${{ matrix.profile }}
+          path: |
+            out/
+            dist/
+
+  smoke:
+    needs: [ build-mac, build-windows, build-manylinux ]
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [ release, dist ]
+        plat:
+          - { os: ubuntu-24.04, artifact: linux-x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, artifact: linux-aarch64-unknown-linux-gnu }
+          - { os: macos-latest, artifact: mac-aarch64-apple-darwin }
+          - { os: macos-15-intel, artifact: mac-x86_64-apple-darwin }
+          - { os: windows-latest, artifact: windows }
+    runs-on: ${{ matrix.plat.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: res-${{ matrix.plat.artifact }}-${{ matrix.profile }}
+          path: res
+      - run: mkdir -p wheel && cp res/dist/*.whl wheel/
+        shell: bash
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: .github/fp/smoke.sh
+        shell: bash
+
+  pkg:
+    needs: lock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: lock, path: lock }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler clang libclang-dev && pip install -q 'maturin>=1.5,<2.0'
+      - run: .github/fp/pkg.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: pkg, path: out/ }
