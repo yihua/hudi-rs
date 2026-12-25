@@ -787,6 +787,7 @@ async fn test_incremental_window_before_the_active_timeline_is_refused() {
         .with_option("hoodie.keep.max.commits", "3")
         .with_option("hoodie.clean.commits.retained", "1")
         .with_option("hoodie.commits.archival.batch", "1")
+        .with_option("hoodie.metadata.compact.max.delta.commits", "1")
         .create()
         .await
         .unwrap();
