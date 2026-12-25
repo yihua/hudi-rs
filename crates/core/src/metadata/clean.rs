@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! Reading a completed clean instant.
+//! Reading a completed clean instant, and the plan of a clean.
 
 use crate::Result;
 use crate::metadata::decode_first_record;
@@ -46,6 +46,35 @@ impl CleanMetadata {
     /// The earliest commit whose file slices the clean kept, if it recorded one.
     pub fn earliest_commit_to_retain(&self) -> Option<&str> {
         Some(self.earliest_commit_to_retain.as_str()).filter(|s| !s.is_empty())
+    }
+}
+
+/// The fields of `HoodieCleanerPlan`, stored in `.clean.requested`, this crate
+/// reads.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CleanerPlan {
+    /// Absent under `KEEP_LATEST_FILE_VERSIONS`.
+    #[serde(default)]
+    earliest_instant_to_retain: Option<ActionInstant>,
+}
+
+/// The field of `HoodieActionInstant` this crate reads.
+#[derive(Debug, Deserialize)]
+struct ActionInstant {
+    timestamp: String,
+}
+
+impl CleanerPlan {
+    pub fn from_avro_bytes(bytes: &[u8]) -> Result<Self> {
+        decode_first_record(bytes, "cleaner plan")
+    }
+
+    pub fn earliest_retained(&self) -> Option<&str> {
+        self.earliest_instant_to_retain
+            .as_ref()
+            .map(|instant| instant.timestamp.as_str())
+            .filter(|instant| !instant.is_empty())
     }
 }
 
