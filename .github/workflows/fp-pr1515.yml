@@ -1,0 +1,50 @@
+name: PR 1515 on Windows (throwaway)
+
+on:
+  push:
+    branches:
+      - 'fp/**'
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install protobuf compiler
+        run: choco install protoc --yes
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-pc-windows-msvc
+          command: build
+          args: --release --strip -m python/Cargo.toml --out dist
+      - name: Path forms
+        shell: bash
+        run: |
+          python -m pip install -q dist/*.whl pytest pandas numpy
+          python .github/fp/winpath.py
+      - name: test_table_write.py
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/t" && cp python/tests/test_table_write.py "$RUNNER_TEMP/t/"
+          cd "$RUNNER_TEMP/t" && python -m pytest -q -p no:cacheprovider -rf test_table_write.py 2>&1 | tail -40
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: wheel-pr1515, path: dist/ }
+
+  unit:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install protobuf compiler
+        run: choco install protoc --yes
+      - name: hudi-core storage::util tests
+        run: cargo test -p hudi-core --lib --no-default-features storage::util
