@@ -139,3 +139,7 @@ debug = false
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+[profile.dist-thin]
+inherits = "dist"
+lto = "thin"

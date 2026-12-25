@@ -15,13 +15,12 @@ jobs:
         with: { name: lock, path: lock/Cargo.lock }
 
   build-mac:
-    if: false
     needs: lock
     strategy:
       fail-fast: false
       matrix:
         target: [ x86_64-apple-darwin, aarch64-apple-darwin ]
-        profile: [ release, dist ]
+        profile: [ dist-thin ]
     runs-on: macos-latest
     timeout-minutes: 240
     steps:
@@ -61,12 +60,11 @@ jobs:
             dist/
 
   build-windows:
-    if: false
     needs: lock
     strategy:
       fail-fast: false
       matrix:
-        profile: [ release, dist ]
+        profile: [ dist-thin ]
     runs-on: windows-latest
     timeout-minutes: 240
     steps:
@@ -115,12 +113,8 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ ubuntu-24.04, ubuntu-22.04-arm ]
-        profile: [ release, dist ]
-        rep: [ 1, 2 ]
-        exclude:
-          - { runner: ubuntu-24.04, profile: release }
-          - { runner: ubuntu-24.04, rep: 2 }
-          - { runner: ubuntu-22.04-arm, profile: release, rep: 2 }
+        profile: [ dist-thin ]
+        rep: [ 1 ]
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
@@ -164,12 +158,12 @@ jobs:
             dist/
 
   smoke:
-    if: false
     needs: [ build-mac, build-windows, build-manylinux ]
+    if: always()
     strategy:
       fail-fast: false
       matrix:
-        profile: [ release, dist ]
+        profile: [ dist-thin ]
         plat:
           - { os: ubuntu-24.04, artifact: linux-x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04-arm, artifact: linux-aarch64-unknown-linux-gnu }
@@ -182,7 +176,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: res-${{ matrix.plat.artifact }}-${{ matrix.profile }}
+          name: res-${{ matrix.plat.artifact }}-${{ matrix.profile }}${{ startsWith(matrix.plat.artifact, 'linux') && '-1' || '' }}
           path: res
       - run: mkdir -p wheel && cp res/dist/*.whl wheel/
         shell: bash
