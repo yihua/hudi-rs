@@ -131,3 +131,11 @@ zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 # build with `--config 'profile.dev.package."*".debug=true'`.
 [profile.dev.package."*"]
 debug = false
+
+# The published Python wheels. Whole-program optimization over one codegen unit gives a smaller
+# extension module at the cost of a longer, single-threaded link, so only the release workflow
+# uses it; `--release` builds keep the faster default.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
