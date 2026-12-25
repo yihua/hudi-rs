@@ -518,6 +518,29 @@ jobs:
         with:
           path: target
           key: ${{ steps.wheel-cache-key.outputs.key }}
+      # The release workflow builds with the `dist` profile, whose LTO link is
+      # where a profile-only break would show. Pushes build and import that wheel
+      # too, after the cache is saved so pull requests keep restoring the
+      # `--release` output; pull requests skip it to keep their build time.
+      - name: Free the release build output
+        if: github.event_name == 'push'
+        run: sudo rm -rf target/${{ matrix.target }}/release dist
+      - name: Build the wheel with the release workflow's profile
+        if: github.event_name == 'push'
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          command: build
+          args: --profile dist --strip -m python/Cargo.toml --out dist
+          manylinux: '2014'
+          before-script-linux: |
+            source .github/scripts/manylinux-build-deps.sh
+      - name: Import the release-profile wheel
+        if: github.event_name == 'push'
+        run: |
+          ls -l dist/*.whl
+          python -m pip install --force-reinstall dist/*.whl
+          python -c "import hudi; print(hudi.__file__)"
 
   publish-coverage:
     name: Publish coverage reports to codecov.io
