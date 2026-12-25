@@ -1,0 +1,34 @@
+name: PR 1507 base on Windows (throwaway)
+
+on:
+  push:
+    branches:
+      - 'fp/**'
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install protobuf compiler
+        run: choco install protoc --yes
+      - name: Compile hudi-core lib tests
+        shell: bash
+        run: cargo test -p hudi-core --lib --no-default-features --no-run 2>&1 | tee compile.log | tail -60; exit ${PIPESTATUS[0]}
+      - name: Run hudi-core lib tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p hudi-core --lib --no-default-features -- --test-threads=4 2>&1 | tee test.log | tail -80
+      - name: Failures
+        if: always()
+        shell: bash
+        run: |
+          grep -E "^test .* FAILED|^failures:|panicked at|^test result" test.log | head -100 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: logs-pr1507-base, path: "*.log" }
