@@ -198,7 +198,11 @@ pub fn pending_clustering_table_fresh(mor: bool) -> PathBuf {
         .join("data")
         .join("pending_clustering")
         .join(zip);
-    extract_test_table_fresh(&zip_path).join(table)
+    // Throwaway shim for the integration run: keep the extraction alive.
+    let fresh = extract_test_table_fresh(&zip_path).join(table);
+    let path = fresh.as_path().to_path_buf();
+    std::mem::forget(fresh);
+    path
 }
 
 fn cached_extract_dir(zip_path: &Path) -> PathBuf {

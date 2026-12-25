@@ -5033,7 +5033,10 @@ mod postgres_debezium_tables {
         let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../test/data/postgres_debezium/postgres_debezium_mor.zip");
         let path = hudi_test::extract_test_table_fresh(&zip).join("postgres_debezium_mor");
-        path.to_str().unwrap().to_string()
+        // Throwaway shim for the integration run: keep the extraction alive.
+        let uri = path.as_str().to_string();
+        std::mem::forget(path);
+        uri
     }
 
     async fn rows(uri: &str, options: ReadOptions) -> Result<Vec<(String, i32, String)>> {
