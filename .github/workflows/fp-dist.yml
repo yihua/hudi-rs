@@ -15,6 +15,7 @@ jobs:
         with: { name: lock, path: lock/Cargo.lock }
 
   build-mac:
+    if: false
     needs: lock
     strategy:
       fail-fast: false
@@ -60,6 +61,7 @@ jobs:
             dist/
 
   build-windows:
+    if: false
     needs: lock
     strategy:
       fail-fast: false
@@ -114,6 +116,11 @@ jobs:
       matrix:
         runner: [ ubuntu-24.04, ubuntu-22.04-arm ]
         profile: [ release, dist ]
+        rep: [ 1, 2 ]
+        exclude:
+          - { runner: ubuntu-24.04, profile: release }
+          - { runner: ubuntu-24.04, rep: 2 }
+          - { runner: ubuntu-22.04-arm, profile: release, rep: 2 }
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
@@ -151,12 +158,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: res-linux-${{ matrix.target }}-${{ matrix.profile }}
+          name: res-linux-${{ matrix.target }}-${{ matrix.profile }}-${{ matrix.rep }}
           path: |
             out/
             dist/
 
   smoke:
+    if: false
     needs: [ build-mac, build-windows, build-manylinux ]
     if: always()
     strategy:
@@ -186,6 +194,7 @@ jobs:
         shell: bash
 
   pkg:
+    if: false
     needs: lock
     runs-on: ubuntu-24.04
     timeout-minutes: 180

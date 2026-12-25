@@ -26,5 +26,6 @@ for k, v in m.items():
     print(f"{k}={v}")
 EOF
 df -h . >> out/result.txt
+cp "$mem.timeline" out/mem-timeline.txt 2>/dev/null || true
 cat out/result.txt
 { echo '```'; cat out/result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
