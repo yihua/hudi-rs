@@ -1347,6 +1347,94 @@ class HudiTable:
             List[str]: The pending instant times.
         """
         ...
+    def create_savepoint(
+        self,
+        instant_time: Optional[str] = None,
+        *,
+        user: Optional[str] = None,
+        comments: Optional[str] = None,
+    ) -> "HudiSavepoint":
+        """
+        Savepoint a completed commit, so that Java's cleaner keeps its file slices,
+        timeline archival stops at it, and Spark can restore the table to it
+        (``CALL rollback_to_savepoint``). The savepoint is stored as Java stores it,
+        and Spark's ``CALL show_savepoints`` lists it.
+
+        The savepoints section of the maintenance guide has the limits, such as what
+        Java's cleaner can still delete and what to do before a restore.
+
+        Parameters:
+            instant_time (Optional[str]): Requested time of the commit; the latest
+                completed commit when omitted.
+            user (Optional[str]): Who made the savepoint; empty when omitted.
+            comments (Optional[str]): Free text; empty when omitted.
+
+        Returns:
+            HudiSavepoint: The savepoint created.
+
+        Raises:
+            HudiUnsupportedError: If the table is on a version this writer does not write,
+                is set up for concurrent writers or has several base file formats, or if
+                instants after a still active commit are archived.
+            HudiWriteConflictError: If the timeline keeps changing during the call. Nothing
+                was written, so call it again.
+            HudiCoreError: If the table has no commit; if the commit is pending, archived,
+                unknown or already savepointed; if the latest clean retains only later
+                commits; if a clean deleted or is about to delete a file the commit needs;
+                if a rollback or restore that undoes it or an earlier commit,
+                or a write requested before it other than a compaction, is pending; or if
+                commits completed around it in another order than they were requested in, or
+                a completed merge-on-read compaction was requested while it was being
+                written.
+        """
+        ...
+    def savepoints(self) -> List["HudiSavepoint"]:
+        """
+        The completed savepoints on the timeline this handle listed, oldest commit
+        first, whichever engine made them.
+
+        Returns:
+            List[HudiSavepoint]: Empty when the table has none.
+
+        Raises:
+            HudiCoreError: If a savepoint's metadata cannot be read.
+        """
+        ...
+    def delete_savepoint(self, instant_time: str) -> None:
+        """
+        Delete the savepoint of the commit requested at ``instant_time``.
+
+        Parameters:
+            instant_time (str): Requested time of the savepointed commit.
+
+        Raises:
+            HudiUnsupportedError: If the table is on a version this writer does not write or
+                is set up for concurrent writers.
+            HudiCoreError: If that commit has no savepoint, nor a leftover file of one from
+                a create or delete that crashed.
+        """
+        ...
+
+@dataclass(init=False)
+class HudiSavepoint:
+    """
+    A completed savepoint, from :meth:`HudiTable.create_savepoint` or
+    :meth:`HudiTable.savepoints`.
+
+    Attributes:
+        requested_time (str): Requested time of the savepointed commit.
+        completion_time (Optional[str]): When the savepoint instant completed, or
+            ``None`` on table version 6, whose timeline records no completion times.
+        user (str): Who made the savepoint.
+        created_at_millis (int): Epoch milliseconds when it was made.
+        comments (str): Free text it was made with.
+    """
+
+    requested_time: str
+    completion_time: Optional[str]
+    user: str
+    created_at_millis: int
+    comments: str
 
 @dataclass(init=False)
 class HudiWriteResult:
