@@ -51,6 +51,8 @@ Cross-checks hudi-rs against the Apache Hudi Spark writer/reader:
 - **L** — rs archival on a table whose metadata table Spark compacts, then a
   Spark write that archives the metadata timeline: both engines still read
   every row
+- **L** — savepoints across engines: rs lists a Spark savepoint with its user
+  and comments, and its archival stops at it
 
 Spark snapshot reads always run twice — with and without
 `hoodie.metadata.enable` — and fail on mismatch, so MDT interop bugs surface
