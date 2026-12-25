@@ -33,3 +33,24 @@ jobs:
         run: |
           python -m pip install -q res/dist/*.whl
           python .github/fp/winpath.py
+
+  intel-thin-smoke:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: res-mac-x86_64-apple-darwin-dist-thin
+          path: res
+          run-id: 51738524260
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: |
+          python -m venv v
+          v/bin/pip install -q res/dist/*.whl pytest pandas numpy
+          v/bin/python -c "import hudi, platform; from hudi import HudiDataFusionDataSource, HudiTable; print('import ok', platform.machine())"
+          mkdir t && cp python/tests/test_table_write.py t/ && cd t
+          ../v/bin/python -m pytest -q -p no:cacheprovider test_table_write.py 2>&1 | tail -3
