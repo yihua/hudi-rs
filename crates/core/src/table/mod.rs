@@ -2514,6 +2514,8 @@ impl Table {
                     crate::file_group::incremental::require_commit_metadata(&self.hudi_configs)?;
                     return Ok(options);
                 };
+                self.refuse_window_predating_active_timeline(&options, &start, &end)
+                    .await?;
                 self.resolve_incremental_window(options, &start, &end)
             }
         }
@@ -2755,38 +2757,100 @@ impl Table {
             .await
     }
 
-    /// Warn when an incremental window reaches below the active timeline.
+    /// Refuse an incremental window that reaches below the active timeline.
     ///
     /// Archived instants are not read (see
     /// [`TimelineLoader::load_archived_instants`](crate::timeline::loader::TimelineLoader::load_archived_instants)),
     /// so a window whose start predates the archival boundary can only ever
     /// report the commits still in the active timeline. Java's
-    /// `IncrementalQueryAnalyzer` falls back to the archived timeline for exactly
-    /// this case. Until that is implemented, say so — a range query silently
-    /// returning fewer commits than the range contains is the failure mode a
-    /// downstream consumer cannot detect for itself.
-    fn warn_if_window_predates_active_timeline(&self, start: &str) {
-        if let Some(message) = self.window_predates_active_timeline(start) {
-            log::warn!("{message}");
+    /// `IncrementalQueryAnalyzer` reads the archived timeline for this case, and
+    /// its Spark relations fall back to a full table scan. Until either is
+    /// implemented, a read of a table with archived commits fails rather than
+    /// return fewer commits than its window holds, which a downstream consumer
+    /// cannot detect for itself. The error names the ways out: a snapshot read
+    /// followed by incremental reads from the latest completion time, and on
+    /// timeline layout 2 a window that starts at the boundary, which reads the
+    /// active commits unless an archived instant completed inside it
+    /// (see [`Self::refuse_window_an_archived_instant_completed_in`]).
+    ///
+    /// The boundary is the earliest active instant's requested time, and the
+    /// completion times of archived commits are not read here, so a window that starts
+    /// at or after the last archived commit's completion is refused too, although
+    /// it misses nothing. So is any window starting before the active timeline of
+    /// a table version 6 table whose archive holds only clean or rollback
+    /// instants, which Java archives on their own schedule.
+    async fn refuse_window_predating_active_timeline(
+        &self,
+        options: &ReadOptions,
+        start: &str,
+        end: &str,
+    ) -> Result<()> {
+        let Some(boundary) = self.window_predates_active_timeline(start) else {
+            return self
+                .refuse_window_an_archived_instant_completed_in(start, end)
+                .await;
+        };
+        // A start below the first active instant misses nothing on a table that
+        // never archived: an unbounded window starts below every instant.
+        if !self.timeline.has_archived_instants().await? {
+            return Ok(());
         }
+        let window = match options.start_timestamp() {
+            Some(_) => format!("incremental read starts at '{start}', before"),
+            None => "incremental read has no start, so it reaches before".to_string(),
+        };
+        // The start is exclusive. On layout 1 it bounds requested times, so a
+        // window starting at the boundary would leave out the commit there.
+        let active_only = if self.timeline.is_layout_two() {
+            format!(
+                "; to read only the active commits, start the window at '{boundary}', which is \
+                 also refused if an archived instant completed inside that window"
+            )
+        } else {
+            String::new()
+        };
+        Err(CoreError::Unsupported(format!(
+            "{window} the active timeline begins at '{boundary}', and archived commits are not \
+             read, so the window may be missing changes. To read the whole table, take a \
+             snapshot read and continue incrementally from the table's latest completion \
+             time{active_only}"
+        )))
     }
 
-    /// The warning [`Self::warn_if_window_predates_active_timeline`] emits, or
-    /// `None` when the window is wholly inside the active timeline.
-    ///
-    /// Split out from the logging so the condition can be asserted: a warning
-    /// that stops firing is indistinguishable from one that never did, and this
-    /// is the only thing telling a caller their range came back short.
-    fn window_predates_active_timeline(&self, start: &str) -> Option<String> {
+    /// Refuse a window starting at or after the active timeline's boundary that
+    /// an archived instant completed in. On layout 2 the window bounds completion
+    /// times while the boundary is a requested time, and an instant requested
+    /// before every active one can complete after some of them, as a delta
+    /// commit can complete after a compaction requested later. The archive is
+    /// read only on this path, and only on a layout 2 table that has one. Any
+    /// archived action counts, since the history is read without its action
+    /// column, and, as in Java, an instant that ran for over a day may be missed.
+    async fn refuse_window_an_archived_instant_completed_in(
+        &self,
+        start: &str,
+        end: &str,
+    ) -> Result<()> {
+        let Some((requested, completed)) = self
+            .timeline
+            .archived_instant_completed_in(start, end)
+            .await?
+        else {
+            return Ok(());
+        };
+        Err(CoreError::Unsupported(format!(
+            "incremental read from '{start}' to '{end}' covers the archived instant \
+             '{requested}', which completed at '{completed}', and archived commits are not \
+             read, so the window may be missing changes. To read the whole table, take a snapshot read and \
+             continue incrementally from the table's latest completion time"
+        )))
+    }
+
+    /// The earliest active instant when a window starting at `start` reaches
+    /// below it, or `None` when the window is wholly inside the active timeline.
+    fn window_predates_active_timeline(&self, start: &str) -> Option<&str> {
         let boundary = self.timeline.earliest_active_instant.as_deref()?;
         // Instant times are compared as strings, the way Hudi compares them.
-        (start < boundary).then(|| {
-            format!(
-                "incremental read starts at '{start}', before the active timeline begins at \
-                 '{boundary}'; commits archived below that point are not read, so this window \
-                 reports fewer changes than it covers"
-            )
-        })
+        (start < boundary).then_some(boundary)
     }
 
     /// Read records, dispatching on `options.query_type`.
@@ -2803,7 +2867,8 @@ impl Table {
     /// # Errors
     ///
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
-    /// still a METADATA_ONLY bootstrap skeleton.
+    /// still a METADATA_ONLY bootstrap skeleton, or when an incremental window reaches
+    /// archived commits (see [`ReadOptions::with_start_timestamp`]).
     /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
     /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     pub async fn read(&self, options: &ReadOptions) -> Result<Vec<RecordBatch>> {
@@ -2862,7 +2927,6 @@ impl Table {
         else {
             return Ok(Vec::new());
         };
-        self.warn_if_window_predates_active_timeline(start);
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
             .get_file_slices_between_inner(
@@ -3979,16 +4043,14 @@ mod tests {
         Ok(())
     }
 
-    /// The only thing telling a caller their incremental range came back short.
+    /// The condition an incremental read is refused on.
     ///
     /// Archived commits are not enumerated unless
     /// `hoodie.internal.timeline.archived.enabled` is set, so a window reaching
-    /// below the active timeline reports fewer changes than it covers. That is
-    /// silent except for this warning — and a warning nothing asserts is one
-    /// that can stop firing without anyone noticing.
+    /// below the active timeline would report fewer changes than it covers.
     ///
     /// Both directions are asserted: a window inside the active timeline must
-    /// stay quiet, or the warning would be noise a caller learns to ignore.
+    /// pass, or every incremental read of an archived table would fail.
     #[tokio::test]
     async fn test_window_predating_the_active_timeline_is_reported() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
@@ -4002,12 +4064,10 @@ mod tests {
 
         // A start below the boundary: the window covers commits that are no
         // longer enumerable.
-        let message = hudi_table
-            .window_predates_active_timeline("00000000000000")
-            .expect("a start below the active timeline must be reported");
-        assert!(
-            message.contains("00000000000000") && message.contains(&boundary),
-            "the warning must name both the requested start and the boundary, got: {message}"
+        assert_eq!(
+            hudi_table.window_predates_active_timeline("00000000000000"),
+            Some(boundary.as_str()),
+            "a start below the active timeline must be reported with the boundary"
         );
 
         // The boundary itself, and anything after it, is wholly inside the
@@ -4024,9 +4084,208 @@ mod tests {
         let after = format!("{boundary}9");
         assert!(
             hudi_table.window_predates_active_timeline(&after).is_none(),
-            "a window inside the active timeline must not warn"
+            "a window inside the active timeline must not be refused"
         );
         Ok(())
+    }
+
+    /// An archived commit is requested before every active one, but on layout 2
+    /// can complete after some of them, so a window starting at or after the
+    /// boundary can still reach it. A handle reads the history once per timeline
+    /// listing, however many windows it checks.
+    #[tokio::test]
+    async fn test_window_an_archived_commit_completed_in_is_refused() {
+        use crate::storage::counting::CountingObjectStore;
+        use crate::timeline::lsm_tree::tests::history_file;
+        use arrow_array::{Int64Array, StringArray};
+        use object_store::local::LocalFileSystem;
+
+        let batch = |id: &str| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(Int64Array::from(vec![1])),
+                ],
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let mut completed = Vec::new();
+        for id in ["a", "b", "c"] {
+            let result = table.upsert([batch(id)]).await.unwrap();
+            completed.push(result.completion_time.unwrap());
+        }
+        // Requested just before the first active commit; one completed after it,
+        // one after every active commit.
+        let before = |instant: &str, millis: i64| {
+            const FORMAT: &str = "%Y%m%d%H%M%S%3f";
+            (chrono::NaiveDateTime::parse_from_str(instant, FORMAT).unwrap()
+                - chrono::TimeDelta::milliseconds(millis))
+            .format(FORMAT)
+            .to_string()
+        };
+        let boundary = Table::new(base_uri)
+            .await
+            .unwrap()
+            .timeline
+            .earliest_active_instant
+            .clone()
+            .unwrap();
+        let (requested, late) = (before(&boundary, 2), before(&boundary, 1));
+        let history = dir.path().join(".hoodie/timeline/history");
+        std::fs::create_dir_all(&history).unwrap();
+        let publish = |version: usize, files: &[(String, Vec<u8>)]| {
+            // Named by the manifest but absent: a file of instants requested over
+            // a day before the boundary must not be read.
+            let mut entries = vec![
+                r#"{"fileName":"00000000000000001_00000000000000002_0.parquet","fileLen":100}"#
+                    .to_string(),
+            ];
+            for (name, bytes) in files {
+                std::fs::write(history.join(name), bytes).unwrap();
+                entries.push(format!(
+                    r#"{{"fileName":"{name}","fileLen":{}}}"#,
+                    bytes.len()
+                ));
+            }
+            std::fs::write(
+                history.join(format!("manifest_{version}")),
+                format!(r#"{{"files":[{}]}}"#, entries.join(",")),
+            )
+            .unwrap();
+            std::fs::write(history.join("_version_"), version.to_string()).unwrap();
+        };
+        let first_file = (
+            format!("{requested}_{late}_0.parquet"),
+            history_file(&[
+                (&requested, Some(&completed[1])),
+                (&late, Some("99991231235959999")),
+            ]),
+        );
+        publish(1, std::slice::from_ref(&first_file));
+
+        let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+        let mut table = TableBuilder::from_base_uri(base_uri)
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        // Listings of the archive folder, reads of `_version_` and reads of the
+        // manifests.
+        let lookups = || {
+            (
+                counts
+                    .listed_prefixes()
+                    .iter()
+                    .filter(|prefix| prefix.ends_with("timeline/history"))
+                    .count(),
+                counts.requests_to("history/_version_").1,
+                counts.requests_to("history/manifest_1").1
+                    + counts.requests_to("history/manifest_2").1,
+            )
+        };
+        let file_reads = || counts.requests_to(&first_file.0).1;
+        assert!(completed[0] >= boundary);
+        let window_from = |start: &str| {
+            ReadOptions::new()
+                .with_query_type(QueryType::Incremental)
+                .with_start_timestamp(start)
+        };
+        let rows =
+            |batches: Vec<RecordBatch>| batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(lookups(), (0, 0, 0));
+        let err = table.read(&window_from(&completed[0])).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(message)
+                if message.contains(&requested) && message.contains(&completed[1])),
+            "{err}"
+        );
+        assert_eq!(lookups(), (1, 1, 1));
+        let read_once = file_reads();
+        assert!(read_once > 0);
+
+        // The archived commit completed at the start, so the window leaves it out.
+        let after_archived = window_from(&completed[1]);
+        assert_eq!(rows(table.read(&after_archived).await.unwrap()), 1);
+        // The other completed after the window ends, at the latest completion.
+        let up_to_date = window_from(&completed[2]);
+        assert_eq!(rows(table.read(&up_to_date).await.unwrap()), 0);
+        // A caller that plans slices and builds a reader checks the window twice.
+        table.get_file_slices(&after_archived).await.unwrap();
+        table
+            .create_file_group_reader_with_options(Some(&after_archived), empty_options())
+            .await
+            .unwrap();
+        // None of them, nor a clone of the handle, read the history again.
+        table.clone().read(&after_archived).await.unwrap();
+        assert_eq!((lookups(), file_reads()), ((1, 1, 1), read_once));
+
+        // A write reloads the timeline, and the next window reads the history as
+        // it is then.
+        let archived_since = before(&boundary, 3 * 60 * 60 * 1000);
+        publish(
+            2,
+            &[
+                first_file.clone(),
+                (
+                    format!("{archived_since}_{archived_since}_0.parquet"),
+                    history_file(&[(&archived_since, Some(&completed[2]))]),
+                ),
+            ],
+        );
+        table.upsert([batch("d")]).await.unwrap();
+        let before_read = lookups();
+        let err = table.read(&after_archived).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(message) if message.contains(&archived_since)),
+            "{err}"
+        );
+        let (lists, versions, manifests) = lookups();
+        assert_eq!(
+            (lists, versions, manifests),
+            (before_read.0 + 1, before_read.1 + 1, before_read.2 + 1)
+        );
+
+        // With an unreadable manifest, a lookup that reads the history fails,
+        // which shows the two that pass read nothing: an empty window, and one
+        // starting over a day after the boundary.
+        let table = Table::new(base_uri).await.unwrap();
+        let manifest = std::fs::read(history.join("manifest_2")).unwrap();
+        std::fs::write(history.join("manifest_2"), "not a manifest").unwrap();
+        let lookup = |after: &str, up_to: &str| {
+            let (after, up_to) = (after.to_string(), up_to.to_string());
+            let timeline = &table.timeline;
+            async move { timeline.archived_instant_completed_in(&after, &up_to).await }
+        };
+        assert!(lookup(&completed[0], &completed[2]).await.is_err());
+        assert_eq!(lookup(&completed[2], &completed[2]).await.unwrap(), None);
+        assert_eq!(
+            lookup("20991231000000000", "20991231000000001")
+                .await
+                .unwrap(),
+            None
+        );
+        // The failure is not kept. A window starting 25 hours after the boundary
+        // needs only instants from an hour before it, yet what it reads serves
+        // the earlier window too.
+        std::fs::write(history.join("manifest_2"), manifest).unwrap();
+        let day_later = before(&boundary, -25 * 60 * 60 * 1000);
+        assert_eq!(lookup(&day_later, "99991231235959998").await.unwrap(), None);
+        assert_eq!(
+            lookup(&completed[1], &completed[2]).await.unwrap(),
+            Some((archived_since, completed[2].clone()))
+        );
     }
 
     mod test_parse_write_filter {

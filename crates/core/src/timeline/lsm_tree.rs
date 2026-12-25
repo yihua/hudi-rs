@@ -216,39 +216,101 @@ pub(crate) async fn read_manifest(
 /// Completion times, keyed by requested time, of the archived instants in
 /// `requested`, read from the current history files whose name range holds
 /// one of them. An instant the history does not hold, or no history, is left
-/// out.
-///
-/// A manifest or file that the current version names can be gone by the time
-/// it is read, when another writer publishes a newer version and removes what
-/// the old one named. A failed read is therefore retried once if `_version_`
-/// has moved since.
+/// out. Retried as [`read_current_history`] says.
 pub(crate) async fn read_archived_completion_times(
     storage: &Storage,
     history_dir: &str,
     requested: &BTreeSet<String>,
 ) -> Result<HashMap<String, String>> {
+    read_current_history(storage, history_dir, |manifest| async move {
+        let files: Vec<&LsmFileEntry> = manifest
+            .files
+            .iter()
+            .filter(|entry| {
+                file_range(entry).is_some_and(|(file_min, file_max)| {
+                    requested
+                        .range::<str, _>((Bound::Included(file_min), Bound::Included(file_max)))
+                        .next()
+                        .is_some()
+                })
+            })
+            .collect();
+        let mut times = completion_times_in_files(storage, history_dir, &files).await?;
+        times.retain(|instant, _| requested.contains(instant));
+        Ok(times)
+    })
+    .await
+}
+
+/// The archived instants requested before `boundary` that completed after it,
+/// as `(requested, completion)`. Only history files whose name range reaches
+/// from [`archive_lookup_start`] of `boundary` to `boundary` are read, two time
+/// columns each. Retried as [`read_current_history`] says.
+pub(crate) async fn archived_instants_completed_after(
+    storage: &Storage,
+    history_dir: &str,
+    boundary: &str,
+) -> Result<Vec<(String, String)>> {
+    let earliest = &archive_lookup_start(boundary);
+    read_current_history(storage, history_dir, |manifest| async move {
+        let files: Vec<&LsmFileEntry> = manifest
+            .files
+            .iter()
+            .filter(|entry| {
+                file_range(entry).is_some_and(|(file_min, file_max)| {
+                    file_max >= earliest.as_str() && file_min < boundary
+                })
+            })
+            .collect();
+        let mut times = completion_times_in_files(storage, history_dir, &files).await?;
+        times.retain(|requested, completion| {
+            requested.as_str() < boundary && completion.as_str() > boundary
+        });
+        Ok(times.into_iter().collect())
+    })
+    .await
+}
+
+/// The earliest requested time an archived instant completing after `after`
+/// is looked for at, in the 17-digit form, or `""` (every instant) when `after`
+/// does not parse.
+///
+/// Like Java's `CompletionTimeQueryViewV2`, which "assumes any
+/// instant/transaction lasts at most 1 day", an archived instant requested more
+/// than a day before `after` need not be looked for, so one that ran longer and
+/// completed inside a window may be missed without an error. The day is measured
+/// on the instant times themselves, without the timeline's time zone, so two
+/// hours are added for a clock change on a local-time timeline.
+pub(crate) fn archive_lookup_start(after: &str) -> String {
+    let format = if after.len() == 14 {
+        "%Y%m%d%H%M%S"
+    } else {
+        "%Y%m%d%H%M%S%3f"
+    };
+    chrono::NaiveDateTime::parse_from_str(after, format)
+        .ok()
+        .and_then(|time| time.checked_sub_signed(chrono::TimeDelta::hours(26)))
+        .map(|earlier| earlier.format("%Y%m%d%H%M%S%3f").to_string())
+        .unwrap_or_default()
+}
+
+/// Run `read` over the manifest `_version_` names. A manifest or file that the
+/// current version names can be gone by the time it is read, when another
+/// writer publishes a newer version and removes what the old one named. A
+/// failed read is therefore retried once if `_version_` has moved since.
+async fn read_current_history<T, F, Fut>(storage: &Storage, history_dir: &str, read: F) -> Result<T>
+where
+    F: Fn(LsmManifest) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
     let mut version = read_version(storage, history_dir).await?;
     let mut retried = false;
     loop {
-        let read = async {
-            let manifest = read_manifest_at(storage, history_dir, version).await?;
-            let files: Vec<&LsmFileEntry> = manifest
-                .files
-                .iter()
-                .filter(|entry| {
-                    file_range(entry).is_some_and(|(file_min, file_max)| {
-                        requested
-                            .range::<str, _>((Bound::Included(file_min), Bound::Included(file_max)))
-                            .next()
-                            .is_some()
-                    })
-                })
-                .collect();
-            let mut times = completion_times_in_files(storage, history_dir, &files).await?;
-            times.retain(|instant, _| requested.contains(instant));
-            Ok(times)
+        let result = match read_manifest_at(storage, history_dir, version).await {
+            Ok(manifest) => read(manifest).await,
+            Err(error) => Err(error),
         };
-        match read.await {
+        match result {
             Err(error) if !retried => {
                 let latest = read_version(storage, history_dir).await?;
                 if latest == version {
@@ -395,7 +457,7 @@ async fn completion_times_in(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::storage::fault::BeforeRequestStore;
     use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch};
@@ -405,7 +467,17 @@ mod tests {
 
     const HISTORY: &str = "history";
 
-    fn history_file(rows: &[(&str, Option<&str>)]) -> Vec<u8> {
+    /// A day of elapsed time on a local-time timeline can span 25 hours of
+    /// instant time across a clock change; the lookup reaches past both.
+    #[test]
+    fn archive_lookup_start_covers_a_day_across_a_clock_change() {
+        // 2026-03-08 03:30 PDT is 24 elapsed hours after 2026-03-07 02:30 PST.
+        assert!(archive_lookup_start("20260308033000000").as_str() <= "20260307023000000");
+        assert_eq!(archive_lookup_start("20260308033000"), "20260307013000000");
+        assert_eq!(archive_lookup_start("not an instant"), "");
+    }
+
+    pub(crate) fn history_file(rows: &[(&str, Option<&str>)]) -> Vec<u8> {
         let schema = lsm_instant_schema();
         let batch = RecordBatch::try_new(
             schema.clone(),
