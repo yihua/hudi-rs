@@ -5017,6 +5017,76 @@ mod schema_on_write_evolution {
     }
 }
 
+/// Debezium sends a placeholder for a large (TOAST) column that an update did
+/// not change. Hudi Java names that placeholder in the table config, and the
+/// merge keeps the stored value.
+mod postgres_debezium_tables {
+    use super::*;
+    use arrow::compute::concat_batches;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+
+    /// Completion time of the table's first commit, the insert of `a` and `b`.
+    const INSERT_COMPLETED: &str = "20261225070937174";
+
+    fn extract() -> String {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/data/postgres_debezium/postgres_debezium_mor.zip");
+        let path = hudi_test::extract_test_table_fresh(&zip).join("postgres_debezium_mor");
+        path.to_str().unwrap().to_string()
+    }
+
+    async fn rows(uri: &str, options: ReadOptions) -> Result<Vec<(String, i32, String)>> {
+        let batches = Table::new(uri)
+            .await?
+            .read(&options.with_projection(["id", "n", "big"]))
+            .await?;
+        let batch = concat_batches(&batches[0].schema(), &batches)?;
+        let ids = batch.column(0).as_string::<i32>();
+        let ns = batch.column(1).as_primitive::<Int32Type>();
+        let bigs = batch.column(2).as_string::<i32>();
+        let mut rows: Vec<_> = (0..batch.num_rows())
+            .map(|i| (ids.value(i).into(), ns.value(i), bigs.value(i).into()))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    #[tokio::test]
+    async fn test_unavailable_value_keeps_stored_value_after_read_and_compact() -> Result<()> {
+        let uri = &extract();
+        // What Spark returns for the same table.
+        let expected = vec![
+            ("a".to_string(), 1, "x".to_string()),
+            ("b".to_string(), 20, "y".to_string()),
+        ];
+        assert_eq!(rows(uri, ReadOptions::new()).await?, expected);
+
+        let result = Table::new(uri).await?.compact().await?;
+        assert_eq!(result.num_log_files, 1);
+        assert_eq!(rows(uri, ReadOptions::new()).await?, expected);
+        Ok(())
+    }
+
+    /// The window leaves out the insert, so the update has no stored value to
+    /// keep and returns the placeholder, as Spark does.
+    #[tokio::test]
+    async fn test_incremental_read_of_only_the_update_returns_unavailable_value() -> Result<()> {
+        let options = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(INSERT_COMPLETED);
+        assert_eq!(
+            rows(&extract(), options).await?,
+            vec![(
+                "b".to_string(),
+                20,
+                "__debezium_unavailable_value".to_string()
+            )]
+        );
+        Ok(())
+    }
+}
+
 /// Time travel to an instant the cleaner has already cleaned.
 ///
 /// The expected outcomes are what Hudi 1.1.1's Spark reader returns for the
