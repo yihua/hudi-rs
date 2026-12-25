@@ -1,0 +1,95 @@
+name: CI wheel job on push (throwaway)
+
+on:
+  push:
+    branches:
+      - 'fp/**'
+
+jobs:
+  manylinux-wheel-build:
+    name: Build the manylinux wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      # Builds the wheel in the same container, running the same dependency
+      # script, that the release workflow publishes from. Regular CI runs on the
+      # host, whose apt protoc is new enough for lance-encoding's prost-build and
+      # which carries libclang for librocksdb-sys, so a container-only break (see
+      # #750) stays invisible until a release tag is pushed - by which point the
+      # version is burnt on crates.io and cannot be reused.
+      # Main always builds cold, as the release workflow does, and saves its
+      # target directory. A pull request restores only an exact key match: the
+      # cache carries native build-script output (rocksdb's bindgen, protoc
+      # codegen, C objects) made by this container, so a pull request that
+      # changes any input hashed here must build cold to exercise it.
+      - name: Compute the wheel cache key
+        id: wheel-cache-key
+        run: echo "key=manylinux-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml', '.github/scripts/manylinux-build-deps.sh', '.github/workflows/ci.yml') }}" >> "$GITHUB_OUTPUT"
+      - name: Restore the wheel build's target directory
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
+        with:
+          path: target
+          key: ${{ steps.wheel-cache-key.outputs.key }}
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          command: build
+          args: --release --strip -m python/Cargo.toml --out dist
+          # Pin the image rather than relying on the default, so this job and the
+          # release steps are provably the same environment.
+          manylinux: '2014'
+          before-script-linux: |
+            source .github/scripts/manylinux-build-deps.sh
+      # A wheel that compiles is not necessarily a wheel that loads: the
+      # bindings rocksdb generates come from the container's older libclang, and
+      # bad bindings tend to surface on import or first use rather than at
+      # compile time. Each runner installs the wheel it just built.
+      - name: Import the built wheel
+        run: |
+          ls -l dist/*.whl
+          python -m pip install --upgrade pip
+          python -m pip install dist/*.whl
+          python -c "import hudi; print(hudi.__file__)"
+      - name: Save the wheel build's target directory
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: target
+          key: ${{ steps.wheel-cache-key.outputs.key }}
+      # The release workflow builds with the `dist` profile, whose LTO link is
+      # where a profile-only break would show. Pushes build and import that wheel
+      # too, after the cache is saved so pull requests keep restoring the
+      # `--release` output; pull requests skip it to keep their build time.
+      - name: Free the release build output
+        if: github.event_name == 'push'
+        run: sudo rm -rf target/${{ matrix.target }}/release dist
+      - name: Build the wheel with the release workflow's profile
+        if: github.event_name == 'push'
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          command: build
+          args: --profile dist --strip -m python/Cargo.toml --out dist
+          manylinux: '2014'
+          before-script-linux: |
+            source .github/scripts/manylinux-build-deps.sh
+      - name: Import the release-profile wheel
+        if: github.event_name == 'push'
+        run: |
+          ls -l dist/*.whl
+          python -m pip install --force-reinstall dist/*.whl
+          python -c "import hudi; print(hudi.__file__)"
+
