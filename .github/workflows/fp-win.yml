@@ -1,4 +1,4 @@
-name: PR 1515 + 1507 on Windows (throwaway)
+name: Same-instant tests on Windows, temp dir with and without a tilde (throwaway)
 
 on:
   push:
@@ -11,24 +11,26 @@ permissions:
 jobs:
   unit:
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: Install protobuf compiler
-        run: choco install protoc --yes
       - name: Compile hudi-core lib tests
         shell: bash
-        run: cargo test -p hudi-core --lib --no-default-features --no-run 2>&1 | tee compile.log | tail -60; exit ${PIPESTATUS[0]}
-      - name: Run hudi-core lib tests
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test -p hudi-core --lib --no-default-features -- --test-threads=4 2>&1 | tee test.log | tail -80
-      - name: Failures
+        run: cargo test -p hudi-core --lib --no-default-features --no-run 2>&1 | tail -5
+      - name: Default temp dir
         if: always()
         shell: bash
         run: |
-          grep -E "^test .* FAILED|^failures:|panicked at|^test result" test.log | head -100 || true
+          echo "TMP=$TMP"
+          cargo test -p hudi-core --lib --no-default-features -- same_instant_time refuses_the_instant_time_of_a_completed_write 2>&1 | tee default.log | grep -E "^test |test result|panicked" -A1 | head -40
+      - name: Plain temp dir
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p /d/plaintmp
+          export TMP='D:\plaintmp' TEMP='D:\plaintmp'
+          echo "TMP=$TMP"
+          cargo test -p hudi-core --lib --no-default-features -- same_instant_time refuses_the_instant_time_of_a_completed_write 2>&1 | tee plain.log | grep -E "^test |test result|panicked" -A1 | head -40
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: logs-win-1515-1507, path: "*.log" }
+        with: { name: logs-win-same-instant, path: "*.log" }
