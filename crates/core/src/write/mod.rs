@@ -34,6 +34,7 @@
 
 pub(crate) mod append;
 pub(crate) mod archival;
+pub(crate) mod clean;
 pub(crate) mod clustering;
 mod create;
 mod file;
@@ -55,6 +56,7 @@ pub(crate) mod sizing;
 pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
+pub use clean::CleanPlan;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
 pub(crate) use keygen::ensure_supported_key_generator;
