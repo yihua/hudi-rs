@@ -21,6 +21,8 @@ name: Spark parity
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ "fp/spark-parity" ]
   schedule:
     - cron: '0 9 * * *'
   pull_request:
