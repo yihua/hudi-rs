@@ -420,6 +420,8 @@ async fn bootstrap_empty_hfile_partition(
 
 /// Apply file additions and deletions to the metadata table files partition.
 ///
+/// Deletions alone leave the list of partitions as it is, as in Java.
+///
 /// Returns the `files` partition write stats for the caller's single MDT
 /// deltacommit (see [`write_metadata_commit`]).
 pub async fn update_files_partition_entries(
@@ -453,14 +455,17 @@ pub async fn update_files_partition_entries(
             is_deleted: false,
         })
         .collect();
-    let mut entries = vec![(
-        FilesPartitionRecord::ALL_PARTITIONS_KEY.to_string(),
-        encode_files_record(
-            FilesPartitionRecord::ALL_PARTITIONS_KEY,
-            MetadataRecordType::AllPartitions,
-            all_partition_entries,
-        )?,
-    )];
+    let mut entries = Vec::new();
+    if files.iter().any(|(_, _, _, is_deleted)| !is_deleted) {
+        entries.push((
+            FilesPartitionRecord::ALL_PARTITIONS_KEY.to_string(),
+            encode_files_record(
+                FilesPartitionRecord::ALL_PARTITIONS_KEY,
+                MetadataRecordType::AllPartitions,
+                all_partition_entries,
+            )?,
+        ));
+    }
     for (partition, files) in by_partition {
         entries.push((
             partition.clone(),
@@ -1596,6 +1601,158 @@ fn indexed_columns_for_write(
         stats_version,
         table_columns_to_index(table, full_schema, stats_version),
     ))
+}
+
+/// What a clean writes to the metadata table, worked out before it deletes a
+/// file: a setting this writer refuses must not surface once the files are gone.
+pub(crate) struct CleanedFilesRecord {
+    codec: CompressionCodec,
+    /// The version of the `column_stats` records and an empty range per indexed
+    /// column, when the table has that partition.
+    column_stats: Option<(StatsIndexVersion, Vec<ColumnRangeStats>)>,
+}
+
+impl CleanedFilesRecord {
+    /// `None` when `table` has no metadata table.
+    pub async fn prepare(table: &Table) -> Result<Option<Self>> {
+        if !table.is_metadata_table_enabled() {
+            return Ok(None);
+        }
+        let codec = metadata_hfile_codec_for(table)?;
+        if !is_column_stats_enabled(table) {
+            return Ok(Some(Self {
+                codec,
+                column_stats: None,
+            }));
+        }
+        let schema = crate::write::append::schema_with_meta_fields(&table.get_schema().await?);
+        let definitions = table.index_definitions_for_write().await?;
+        let (version, columns) = indexed_columns_for_write(table, definitions.as_ref(), &schema)?;
+        let mut columns: BTreeSet<String> = columns.into_iter().collect();
+        columns.extend(defined_column_stats_columns(definitions.as_ref())?);
+        let empty_range = |column_name| ColumnRangeStats {
+            column_name,
+            min_value: None,
+            max_value: None,
+            range_known: false,
+            value_count: 0,
+            null_count: 0,
+            total_size: 0,
+            total_uncompressed_size: 0,
+        };
+        Ok(Some(Self {
+            codec,
+            column_stats: Some((version, columns.into_iter().map(empty_range).collect())),
+        }))
+    }
+
+    /// Refuse to finish the clean at `instant` when the metadata table has an
+    /// instant of another action at that time, which cleaning up after an earlier
+    /// run would delete. Engines mint each time once, so none is expected.
+    pub async fn ensure_no_other_action(&self, table: &Table, instant: &str) -> Result<()> {
+        let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
+        let storage = table.file_system_view.storage.as_ref();
+        let listed = storage.list_files(Some(&timeline)).await?;
+        let other = listed.iter().find(|file| {
+            file.name.split_once('.').is_some_and(|(times, suffix)| {
+                times.split('_').next() == Some(instant)
+                    && suffix.split('.').next() != Some("deltacommit")
+            })
+        });
+        match other {
+            Some(file) => Err(crate::error::CoreError::Unsupported(format!(
+                "Cannot finish the clean requested at {instant}: the metadata table has {} at \
+                 that time",
+                file.name
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Record that the clean at `instant` deleted `files`, each a partition path
+    /// and a name (Java `HoodieTableMetadataUtil.convertMetadataToRecords`).
+    /// `partition_stats` and the record index keep nothing of a cleaned file.
+    ///
+    /// `resumed` is set when an earlier run of this clean may have come this far.
+    /// A clean that is recorded in full stays so, as its plan never changes, and
+    /// what a crash left of one is deleted first.
+    pub async fn write(
+        &self,
+        table: &Table,
+        instant: &str,
+        files: &[(String, String)],
+        resumed: bool,
+    ) -> Result<()> {
+        let storage = table.file_system_view.storage.as_ref();
+        if resumed {
+            let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
+            let listed = storage.list_files(Some(&timeline)).await?;
+            let completed = format!("{instant}_");
+            if listed.iter().any(|file| {
+                file.name.starts_with(&completed) && file.name.ends_with(".deltacommit")
+            }) {
+                return Ok(());
+            }
+            crate::write::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
+        }
+        let entries: Vec<(String, String, i64, bool)> = files
+            .iter()
+            .map(|(partition, name)| (partition.clone(), name.clone(), 0, true))
+            .collect();
+        fence_metadata_commit(storage, instant).await?;
+        let mut stats = HashMap::from([(
+            MetadataPartitionType::Files.partition_name().to_string(),
+            update_files_partition_entries(storage, instant, &entries, self.codec).await?,
+        )]);
+        if let Some((version, columns)) = &self.column_stats {
+            let partition = MetadataPartitionType::ColumnStats;
+            let mut records: Vec<(String, ColumnStatsMetadata)> = Vec::new();
+            for (partition, name) in files {
+                for stats in column_stats_for_file(name, columns, true) {
+                    let key = column_stats_index_key(partition, name, &stats.column_name);
+                    records.push((key, stats));
+                }
+            }
+            let written = write_stats_log_blocks(
+                table,
+                instant,
+                partition,
+                "col-stats-",
+                DEFAULT_COLUMN_STATS_NUM_FILE_GROUPS,
+                &column_stats_file_id,
+                &records,
+                true,
+                *version,
+                self.codec,
+            )
+            .await?;
+            stats.insert(partition.partition_name().to_string(), written);
+        }
+        let timezone = timeline_timezone(&table.hudi_configs);
+        complete_metadata_commit(storage, instant, stats, &timezone).await
+    }
+}
+
+fn defined_column_stats_columns(
+    definitions: Option<&(String, Option<bytes::Bytes>)>,
+) -> Result<Vec<String>> {
+    let Some(bytes) = definitions
+        .and_then(|(_, existing)| existing.as_deref())
+        .filter(|bytes| !bytes.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    let root: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        crate::error::CoreError::MetadataTable(format!("invalid index definitions: {e}"))
+    })?;
+    let name = MetadataPartitionType::ColumnStats.partition_name();
+    let fields = root.pointer(&format!("/indexDefinitions/{name}/sourceFields"));
+    Ok(fields
+        .and_then(|fields| fields.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|field| field.as_str().map(str::to_string))
+        .collect())
 }
 
 /// Update MDT `column_stats` and `partition_stats` for written files.

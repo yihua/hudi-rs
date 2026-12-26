@@ -40,8 +40,8 @@ pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{
-    AppendOptions, CleanPlan, CompactionResult, Savepoint, SavepointOptions, UpsertOptions,
-    WriteResult,
+    AppendOptions, CleanPlan, CleanResult, CompactionResult, Savepoint, SavepointOptions,
+    UpsertOptions, WriteResult,
 };
 pub use history::HistoryEntry;
 
@@ -1310,9 +1310,11 @@ impl Table {
     /// plan when it was replaced and would be deleted.
     ///
     /// The plan is made from the current timeline, whatever this handle listed.
-    /// A clean another engine left pending is not taken into account. A pending
-    /// write only limits which commits `KEEP_LATEST_COMMITS` lets go, so a read or
-    /// write in progress may still use a file in the plan.
+    /// It is that of a new clean: while one is pending, [`Self::clean`] deletes the
+    /// files of its stored plan instead, whatever the policy is now, so an empty
+    /// plan here does not mean that nothing will be deleted. A pending write only
+    /// limits which commits `KEEP_LATEST_COMMITS` lets go, so a read or write in
+    /// progress may still use a file in the plan.
     ///
     /// # Errors
     ///
@@ -1329,6 +1331,50 @@ impl Table {
     /// default.
     pub async fn plan_clean(&self) -> Result<CleanPlan> {
         boxed(crate::write::clean::plan_clean(&mut self.clone())).await
+    }
+
+    /// Plan a clean as [`Self::plan_clean`] does, delete its files from storage and
+    /// from the metadata table, and return the clean; an empty list when there is
+    /// nothing to delete.
+    ///
+    /// When the timeline holds a pending clean, from a run that stopped halfway
+    /// here or in Spark, this finishes that one, or all of them, each with the plan
+    /// it was stored with, and plans none.
+    /// Until it does, writes go on, but the metadata table is not compacted past
+    /// the pending clean.
+    ///
+    /// The clean is stored as Java stores it, so Spark can finish it and reads its
+    /// result. While it is the latest clean, or stopped halfway, a read as of a
+    /// commit before the earliest one it retained is refused. `KEEP_LATEST_FILE_VERSIONS` records no
+    /// such commit, also when an earlier clean did, and a read as of an older commit
+    /// that is still on the timeline can then miss rows.
+    /// Partition directories stay, also those left without a file.
+    ///
+    /// The paths in a pending clean are matched to this table by bucket and path,
+    /// whatever their scheme or storage account, and the files are deleted from
+    /// this table's own storage. Spark goes by the full paths instead.
+    ///
+    /// A read in progress, or one through a handle opened earlier, fails when a file
+    /// it needs is deleted, or misses its rows without an error when the handle lists
+    /// storage after the clean. Retain enough commits for the longest read, and open
+    /// a new handle after a clean by another one. As for every write, no other process
+    /// may write to the table meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::plan_clean`]; [`CoreError::Unsupported`] on a table set
+    /// up for concurrent writers, one whose metadata table this writer does not
+    /// maintain, or with a pending clean that has an older plan version, deletes
+    /// partition directories or bootstrap source files, or names a file outside
+    /// the table;
+    /// [`CoreError::InvalidValue`] when the table may have come to need a file that
+    /// a pending clean deletes, because of a savepoint or a rollback made since or
+    /// a pending compaction or clustering, in which case Spark must not finish it;
+    /// [`CoreError::WriteConflict`] when the timeline keeps changing while the
+    /// clean is planned. After a storage error the clean may be left pending: call
+    /// this again.
+    pub async fn clean(&mut self) -> Result<Vec<CleanResult>> {
+        boxed(crate::write::clean::clean(self)).await
     }
 
     /// Savepoint a completed commit, so that Java's cleaner keeps its file

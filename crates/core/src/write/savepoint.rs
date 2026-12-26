@@ -39,7 +39,7 @@ use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use crate::write::rollback::{pending_rollback_targets, timeline_listing};
 use crate::write::{append, lock};
 
-const MAX_PLAN_ATTEMPTS: usize = 3;
+pub(crate) const MAX_PLAN_ATTEMPTS: usize = 3;
 
 const MULTIPLE_BASE_FILE_FORMATS_KEY: &str = "hoodie.table.multiple.base.file.formats.enable";
 
@@ -504,7 +504,7 @@ async fn replaced_as_of(table: &Table, timestamp: &str) -> Result<HashSet<(Strin
         .collect())
 }
 
-async fn cleaner_plan(table: &Table, clean: &Instant) -> Result<CleanerPlan> {
+pub(crate) async fn cleaner_plan(table: &Table, clean: &Instant) -> Result<CleanerPlan> {
     let requested = Instant {
         completion_time: None,
         state: State::Requested,
@@ -676,9 +676,9 @@ pub(crate) async fn delete_savepoint(table: &mut Table, instant_time: &str) -> R
     Ok(())
 }
 
-async fn refresh(table: &mut Table) {
+pub(crate) async fn refresh(table: &mut Table) {
     if let Err(error) = table.timeline.reload_completed_commits().await {
-        log::warn!("listing the timeline after a savepoint change failed: {error}");
+        log::warn!("listing the timeline after changing it failed: {error}");
     }
     table.clear_read_caches();
 }

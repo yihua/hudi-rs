@@ -16,33 +16,44 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Planning a clean: `docs/writer-design.md`, section 4.8.
+//! Planning and running a clean: `docs/writer-design.md`, section 4.8.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::str::FromStr;
+use std::sync::Arc;
 
+use futures::TryStreamExt;
 use serde_json::Value;
 
 use crate::Result;
 use crate::config::HudiConfigs;
-use crate::error::CoreError;
+use crate::error::{CoreError, WriteConflictReason};
 use crate::file_group::FileGroup;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::file_group::file_slice::FileSlice;
+use crate::metadata::clean::CleanerPlan;
 use crate::metadata::compaction::CompactionPlan;
 use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+use crate::storage::error::StorageError;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
-use crate::timeline::instant::{Action, Instant};
+use crate::table::fs_view::PartitionListing;
+use crate::timeline::instant::{Action, Instant, State};
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
-use crate::write::append::timeline_dir;
-use crate::write::metadata::{epoch_millis_to_instant_in, timeline_timezone};
-use crate::write::rollback::action_from_fencing_name;
-use crate::write::savepoint::{
-    commits_being_undone, ensure_every_file_is_listed, file_group_and_instant, load_savepoint,
-    slice_file_names,
+use crate::write::append::{generate_instant_time, timeline_dir};
+use crate::write::lock;
+use crate::write::metadata::{
+    CleanedFilesRecord, ensure_supported_metadata_layout, epoch_millis_to_instant_in,
+    timeline_timezone,
 };
+use crate::write::rollback::{action_from_fencing_name, relative_to_base};
+use crate::write::savepoint::{
+    MAX_PLAN_ATTEMPTS, cleaner_plan, commits_being_undone, ensure_every_file_is_listed,
+    file_group_and_instant, load_savepoint, refresh, slice_file_names,
+};
+
+const DELETE_CONCURRENCY: usize = 32;
 
 const UNSUPPORTED_OPTIONS: [(&str, &str, &str); 4] = [
     (
@@ -131,6 +142,14 @@ impl CleanPolicy {
         }
     }
 
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Commits(_) => "KEEP_LATEST_COMMITS",
+            Self::Hours(_) => "KEEP_LATEST_BY_HOURS",
+            Self::FileVersions(_) => "KEEP_LATEST_FILE_VERSIONS",
+        }
+    }
+
     pub(crate) fn earliest_commit_to_retain<'a>(
         &self,
         completed: &'a [Instant],
@@ -162,10 +181,11 @@ impl CleanPolicy {
 /// What a clean would delete, by partition path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanPlan {
-    /// Requested time of the earliest commit whose version of the table stays
-    /// readable. `None` under `KEEP_LATEST_FILE_VERSIONS`, or when nothing can be
-    /// cleaned: too few commits completed, none within the hours retained, or a
-    /// pending write is older than all of them.
+    /// Requested time of the earliest commit this plan retains the files of. An
+    /// earlier clean may have deleted some of them. `None` under
+    /// `KEEP_LATEST_FILE_VERSIONS`, or when nothing can be cleaned: too few commits
+    /// completed, none within the hours retained, or a pending write is older than
+    /// all of them.
     pub earliest_commit_to_retain: Option<String>,
     /// Names of the files to delete, sorted.
     pub files_to_delete: BTreeMap<String, Vec<String>>,
@@ -268,7 +288,11 @@ pub(crate) fn slices_to_clean<'a>(
 
 pub(crate) async fn plan_clean(table: &mut Table) -> Result<CleanPlan> {
     crate::write::ensure_writable_table_version(table)?;
-    let policy = CleanPolicy::from_configs(&table.hudi_configs)?;
+    let timeline_files = reload_timeline(table).await?;
+    plan_from(table, &timeline_files).await
+}
+
+async fn reload_timeline(table: &mut Table) -> Result<Vec<FileMetadata>> {
     let listed = table.timeline.list_active_timeline().await?;
     let timeline_files = listed.files.clone();
     table
@@ -276,7 +300,11 @@ pub(crate) async fn plan_clean(table: &mut Table) -> Result<CleanPlan> {
         .reload_completed_commits_from(Some(listed))
         .await?;
     table.clear_read_caches();
-    let table = &*table;
+    Ok(timeline_files)
+}
+
+async fn plan_from(table: &Table, timeline_files: &[FileMetadata]) -> Result<CleanPlan> {
+    let policy = CleanPolicy::from_configs(&table.hudi_configs)?;
     let completed = &table.timeline.completed_commits;
     if completed.is_empty() {
         return Ok(CleanPlan::default());
@@ -284,7 +312,7 @@ pub(crate) async fn plan_clean(table: &mut Table) -> Result<CleanPlan> {
     ensure_every_file_is_listed(table, "clean").await?;
     let latest = table.timeline.get_latest_commit_time()?;
     let view = table.timeline.create_view_as_of(&latest).await?;
-    if let Some(undone) = commits_being_undone(table, &view, &timeline_files)
+    if let Some(undone) = commits_being_undone(table, &view, timeline_files)
         .await?
         .first()
     {
@@ -293,7 +321,7 @@ pub(crate) async fn plan_clean(table: &mut Table) -> Result<CleanPlan> {
              Complete it first"
         )));
     }
-    let pending = pending_instants(&timeline_files);
+    let pending = pending_instants(timeline_files);
     let earliest_to_retain = policy
         .earliest_commit_to_retain(
             completed,
@@ -310,7 +338,7 @@ pub(crate) async fn plan_clean(table: &mut Table) -> Result<CleanPlan> {
     }
 
     let (savepointed, planned_from, replaced) = futures::try_join!(
-        savepointed_files(table, &timeline_files),
+        savepointed_files(table, timeline_files),
         slices_read_by_plans(table, &pending),
         replaced_file_groups(table),
     )?;
@@ -395,6 +423,372 @@ pub(crate) async fn plan_clean(table: &mut Table) -> Result<CleanPlan> {
         files.sort_unstable();
     }
     Ok(plan)
+}
+
+/// A clean that completed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanResult {
+    /// Requested time of the clean.
+    pub instant_time: String,
+    /// Requested time of the earliest commit this clean retained the files of. An
+    /// earlier clean may have deleted some of them. `None` under
+    /// `KEEP_LATEST_FILE_VERSIONS`.
+    pub earliest_commit_to_retain: Option<String>,
+    /// Names of the files deleted, by partition path, sorted. A file that was
+    /// already gone is among them.
+    pub files_deleted: BTreeMap<String, Vec<String>>,
+}
+
+pub(crate) async fn clean(table: &mut Table) -> Result<Vec<CleanResult>> {
+    lock::ensure_supported_concurrency(&table.hudi_configs)?;
+    crate::write::ensure_writable_table_version(table)?;
+    ensure_supported_metadata_layout(table).await?;
+    for _ in 0..MAX_PLAN_ATTEMPTS {
+        let timeline_files = reload_timeline(table).await?;
+        let pending: Vec<PendingInstant> = pending_instants(&timeline_files)
+            .into_iter()
+            .filter(|instant| instant.action == "clean")
+            .collect();
+        if !pending.is_empty() {
+            let record = CleanedFilesRecord::prepare(table).await?.map(Arc::new);
+            let mut results = Vec::with_capacity(pending.len());
+            for PendingInstant { timestamp, .. } in &pending {
+                match resume_clean(table, timestamp, &timeline_files, record.clone()).await {
+                    Ok(result) => results.push(result),
+                    Err(error) => {
+                        refresh(table).await;
+                        return Err(error);
+                    }
+                }
+            }
+            refresh(table).await;
+            return Ok(results);
+        }
+        let plan = plan_from(table, &timeline_files).await?;
+        if plan.files_to_delete.is_empty() {
+            return Ok(Vec::new());
+        }
+        let plan = cleaner_plan_to_store(table, &plan)?;
+        let files = files_of_plan(table, &plan)?;
+        let record = CleanedFilesRecord::prepare(table).await?.map(Arc::new);
+        if let Some(timestamp) = request_clean(table, &plan, &timeline_files).await? {
+            let result = run_clean(table, &timestamp, plan, files, record, false).await?;
+            refresh(table).await;
+            return Ok(vec![result]);
+        }
+    }
+    Err(CoreError::WriteConflict {
+        reason: WriteConflictReason::InstantLost,
+        message: format!(
+            "Cannot clean: the timeline changed while the clean was planned, in each of \
+             {MAX_PLAN_ATTEMPTS} attempts"
+        ),
+    })
+}
+
+fn cleaner_plan_to_store(table: &Table, plan: &CleanPlan) -> Result<CleanerPlan> {
+    let policy = CleanPolicy::from_configs(&table.hudi_configs)?;
+    let base_url = table.base_url();
+    let base_uri = percent_encoding::percent_decode_str(base_url.as_str())
+        .decode_utf8()
+        .map_err(|e| {
+            CoreError::Unsupported(format!("Cannot clean: the base path is not UTF-8: {e}"))
+        })?;
+    let completed = &table.timeline.completed_commits;
+    let earliest = plan.earliest_commit_to_retain.as_deref();
+    let savepoints: Vec<&str> = table
+        .timeline
+        .listed
+        .savepoints
+        .iter()
+        .map(|savepoint| savepoint.requested_time.as_str())
+        .collect();
+    Ok(CleanerPlan::new(
+        &base_uri,
+        policy.name(),
+        &plan.files_to_delete,
+        completed
+            .iter()
+            .find(|commit| Some(commit.requested_time.as_str()) == earliest)
+            .map(|commit| (commit.requested_time.as_str(), commit.action.as_ref())),
+        completed
+            .last()
+            .map_or("", |commit| commit.requested_time.as_str()),
+        &savepoints,
+    ))
+}
+
+fn plan_depends_on(files: &[FileMetadata]) -> BTreeSet<&str> {
+    files
+        .iter()
+        .map(|file| file.name.as_str())
+        .filter(|name| {
+            name.starts_with(|c: char| c.is_ascii_digit())
+                && name.split_once('.').is_some_and(|(_, suffix)| {
+                    let action = suffix.split('.').next().unwrap_or_default();
+                    !matches!(action, "commit" | "deltacommit" | "inflight")
+                })
+        })
+        .collect()
+}
+
+async fn request_clean(
+    table: &Table,
+    plan: &CleanerPlan,
+    planned_from: &[FileMetadata],
+) -> Result<Option<String>> {
+    let bytes = plan.to_avro_bytes()?;
+    let timezone = timeline_timezone(&table.hudi_configs);
+    let timeline = timeline_dir(table);
+    let storage = table.file_system_view.storage.clone();
+    let planned_from = planned_from.to_vec();
+    let critical_section = lock::lock_provider_for(table).lock().await?;
+    let request = async move {
+        let _critical_section = critical_section;
+        let files = storage.list_files(Some(&timeline)).await?;
+        if plan_depends_on(&files) != plan_depends_on(&planned_from) {
+            return Ok(None);
+        }
+        let timestamp = generate_instant_time(&timezone).await;
+        storage
+            .put_file_if_absent(&format!("{timeline}/{timestamp}.clean.requested"), bytes)
+            .await?;
+        Ok(Some(timestamp))
+    };
+    tokio::spawn(request)
+        .await
+        .map_err(|e| CoreError::Write(format!("clean task failed: {e}")))?
+}
+
+async fn resume_clean(
+    table: &Table,
+    timestamp: &str,
+    timeline_files: &[FileMetadata],
+    record: Option<Arc<CleanedFilesRecord>>,
+) -> Result<CleanResult> {
+    let instant = Instant {
+        requested_time: timestamp.to_string(),
+        completion_time: None,
+        action: Action::Clean,
+        state: State::Requested,
+        epoch_millis: 0,
+    };
+    let plan = cleaner_plan(table, &instant).await?;
+    let files = files_of_plan(table, &plan).map_err(|e| {
+        CoreError::Unsupported(format!(
+            "Cannot finish the clean requested at {timestamp}: {e}"
+        ))
+    })?;
+    let refused = |why: String| {
+        Err(CoreError::InvalidValue(format!(
+            "Cannot finish the pending clean {timestamp}: {why}"
+        )))
+    };
+    let savepointed = savepointed_files(table, timeline_files).await?;
+    if let Some((_, name)) = files.iter().find(|(_, name)| savepointed.contains(name)) {
+        return refused(format!(
+            "a savepoint made since lists {name}, which the clean deletes. Delete the savepoint \
+             first"
+        ));
+    }
+    let latest = table.timeline.get_latest_commit_time()?;
+    let view = table.timeline.create_view_as_of(&latest).await?;
+    if let Some(undone) = commits_being_undone(table, &view, timeline_files)
+        .await?
+        .first()
+    {
+        return refused(format!(
+            "a rollback or restore that undoes commit {undone} has not completed. Complete it \
+             first"
+        ));
+    }
+    ensure_every_file_is_listed(table, "finish a clean of").await?;
+    let planned_from = slices_read_by_plans(table, &pending_instants(timeline_files)).await?;
+    if let Some((partition, name)) = first_file_maybe_needed(table, &files, &planned_from).await? {
+        return refused(format!(
+            "{name} in partition '{partition}', which the clean deletes, is in the latest file \
+             slice of its file group, as after a rollback, or is read by a pending compaction or \
+             clustering, or is not known not to be. Do not finish this clean in Spark, which \
+             would delete the file. Complete the compaction or clustering; or, with nothing \
+             writing to the table, remove {timestamp}.clean.inflight and then \
+             {timestamp}.clean.requested from its timeline, and clean again"
+        ));
+    }
+    if let Some(record) = &record {
+        record.ensure_no_other_action(table, timestamp).await?;
+    }
+    run_clean(table, timestamp, plan, files, record, true).await
+}
+
+async fn first_file_maybe_needed(
+    table: &Table,
+    files: &[(String, String)],
+    planned_from: &HashMap<FileGroupKey, String>,
+) -> Result<Option<(String, String)>> {
+    let replaced = replaced_file_groups(table).await?;
+    let latest = table.timeline.get_latest_commit_time()?;
+    let timeline_view = table.timeline.create_view_as_of(&latest).await?;
+    let mut by_partition: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (partition, name) in files {
+        by_partition.entry(partition).or_default().push(name);
+    }
+    let by_partition: Vec<(&str, Vec<&str>)> = by_partition.into_iter().collect();
+    let (replaced, timeline_view) = (&replaced, &timeline_view);
+    let needed = bounded_in_order(
+        &by_partition,
+        TIMELINE_READ_CONCURRENCY,
+        |(partition, names)| async move {
+            let listing = table
+                .file_system_view
+                .list_partition_on_storage(partition, timeline_view)
+                .await?;
+            let unneeded = unneeded_files(&listing, replaced, planned_from);
+            let needed = names
+                .iter()
+                .find(|name| listing.file_names.contains(**name) && !unneeded.contains(**name));
+            Ok(needed.map(|name| (partition.to_string(), name.to_string())))
+        },
+    )
+    .await?;
+    Ok(needed.into_iter().flatten().next())
+}
+
+fn unneeded_files(
+    listing: &PartitionListing,
+    replaced: &HashMap<FileGroupKey, String>,
+    planned_from: &HashMap<FileGroupKey, String>,
+) -> HashSet<String> {
+    let mut unneeded = HashSet::new();
+    for group in &listing.file_groups {
+        if listing.undecided.contains(&group.file_id) || stray_file(group).is_some() {
+            continue;
+        }
+        let key = (group.partition_path.clone(), group.file_id.clone());
+        let latest = usize::from(!replaced.contains_key(&key));
+        let planned_from = planned_from.get(&key);
+        let earlier = group.file_slices.iter().rev().skip(latest);
+        unneeded.extend(
+            earlier
+                .filter(|(instant, _)| planned_from.is_none_or(|from| *instant < from))
+                .flat_map(|(_, slice)| slice_file_names(slice)),
+        );
+    }
+    unneeded
+}
+
+async fn run_clean(
+    table: &Table,
+    timestamp: &str,
+    plan: CleanerPlan,
+    files: Vec<(String, String)>,
+    record: Option<Arc<CleanedFilesRecord>>,
+    resumed: bool,
+) -> Result<CleanResult> {
+    let started = std::time::Instant::now();
+    let storage = table.file_system_view.storage.clone();
+    let inflight = format!("{}/{timestamp}.clean.inflight", timeline_dir(table));
+    match storage
+        .put_file_if_absent(&inflight, Vec::<u8>::new())
+        .await
+    {
+        Ok(_) | Err(StorageError::AlreadyExists(..)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let storage = &storage;
+    futures::stream::iter(files.iter().map(Ok))
+        .try_for_each_concurrent(DELETE_CONCURRENCY, |(partition, name)| async move {
+            let path = relative_path(partition, name);
+            if let Err(error) = storage.delete_file(&path).await
+                && storage.exists(&path).await.unwrap_or(true)
+            {
+                return Err(CoreError::from(error));
+            }
+            Ok(())
+        })
+        .await?;
+    let result = CleanResult {
+        instant_time: timestamp.to_string(),
+        earliest_commit_to_retain: plan.earliest_retained().map(str::to_string),
+        files_deleted: files.iter().fold(
+            BTreeMap::new(),
+            |mut by_partition: BTreeMap<String, Vec<String>>, (partition, name)| {
+                let names = by_partition.entry(partition.clone()).or_default();
+                names.push(name.clone());
+                by_partition
+            },
+        ),
+    };
+    complete_clean(table, timestamp, plan, files, record, resumed, started).await?;
+    Ok(result)
+}
+
+async fn complete_clean(
+    table: &Table,
+    timestamp: &str,
+    plan: CleanerPlan,
+    files: Vec<(String, String)>,
+    record: Option<Arc<CleanedFilesRecord>>,
+    resumed: bool,
+    started: std::time::Instant,
+) -> Result<()> {
+    let critical_section = lock::lock_provider_for(table).lock().await?;
+    let (table, timestamp) = (table.clone(), timestamp.to_string());
+    let complete = async move {
+        let _critical_section = critical_section;
+        let storage = &table.file_system_view.storage;
+        let timeline = timeline_dir(&table);
+        let completed = format!("{timestamp}_");
+        let listed = storage.list_files(Some(&timeline)).await?;
+        if listed
+            .iter()
+            .any(|file| file.name.starts_with(&completed) && file.name.ends_with(".clean"))
+        {
+            return Ok(());
+        }
+        if let Some(record) = record
+            && !files.is_empty()
+        {
+            record.write(&table, &timestamp, &files, resumed).await?;
+        }
+        let millis = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let bytes = plan.completed_avro_bytes(&timestamp, millis)?;
+        let completion = generate_instant_time(&timeline_timezone(&table.hudi_configs)).await;
+        storage
+            .put_file_if_absent(&format!("{timeline}/{completed}{completion}.clean"), bytes)
+            .await?;
+        Ok(())
+    };
+    tokio::spawn(complete)
+        .await
+        .map_err(|e| CoreError::Write(format!("clean task failed: {e}")))?
+}
+
+fn files_of_plan(table: &Table, plan: &CleanerPlan) -> Result<Vec<(String, String)>> {
+    let base = table.base_url();
+    plan.files_to_delete()?
+        .into_iter()
+        .map(|(partition, name, path)| {
+            let relative = relative_path(partition, &name);
+            let is_inside = !relative
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+                && !relative.starts_with(".hoodie/");
+            if !is_inside || relative_to_base(&base, path)? != relative {
+                return Err(CoreError::Unsupported(format!(
+                    "the plan names {path} as a file of partition '{partition}'"
+                )));
+            }
+            Ok((partition.to_string(), name))
+        })
+        .collect()
+}
+
+fn relative_path(partition: &str, name: &str) -> String {
+    if partition.is_empty() {
+        name.to_string()
+    } else {
+        format!("{partition}/{name}")
+    }
 }
 
 fn stray_file(file_group: &FileGroup) -> Option<String> {
@@ -670,6 +1064,7 @@ async fn replaced_file_groups(table: &Table) -> Result<HashMap<FileGroupKey, Str
 mod tests {
     use super::*;
     use crate::file_group::base_file::BaseFile;
+    use crate::file_group::log_file::LogFile;
     use crate::timeline::instant::Action;
 
     const FILE_ID: &str = "5a226868-2934-4f84-a16f-55124630c68d-0";
@@ -1139,5 +1534,136 @@ mod tests {
                 .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn test_unneeded_files_of_a_partition() {
+        let listed = |name: String| FileMetadata::new(name, 1);
+        let mut live = FileGroup::new(FILE_ID.to_string(), "p".to_string());
+        for n in [10, 20] {
+            let file = BaseFile::try_from(listed(base(n))).unwrap();
+            live.add_base_file(file).unwrap();
+        }
+        let file = LogFile::try_from(listed(log(10))).unwrap();
+        live.add_log_file(file).unwrap();
+        let mut listing = PartitionListing {
+            file_names: HashSet::new(),
+            file_groups: vec![live],
+            undecided: HashSet::new(),
+        };
+        let none = HashMap::new();
+        let replaced = HashMap::from([(key(), time(30))]);
+        let earlier = [base(10), log(10)];
+        assert_eq!(
+            unneeded_files(&listing, &none, &none),
+            HashSet::from(earlier.clone())
+        );
+        assert_eq!(
+            unneeded_files(&listing, &replaced, &none),
+            earlier.into_iter().chain([base(20)]).collect()
+        );
+        listing.undecided = HashSet::from([FILE_ID.to_string()]);
+        assert!(unneeded_files(&listing, &none, &none).is_empty());
+        assert!(unneeded_files(&listing, &replaced, &none).is_empty());
+    }
+
+    async fn table_in(dir: &std::path::Path) -> Table {
+        Table::create(dir.to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap()
+    }
+
+    /// Every path of a plan is checked before anything is deleted: a plan is read
+    /// from storage, and may be another engine's.
+    #[tokio::test]
+    async fn test_plan_of_files_outside_the_table_is_refused() {
+        // A base path that differs when escaped, as Java stores it unescaped.
+        let dir = tempfile::Builder::new().prefix("a b%20").tempdir().unwrap();
+        let table = table_in(dir.path()).await;
+        let base = dir.path().to_str().unwrap();
+        let plan = |base: &str, partition: &str, name: &str| {
+            let files = BTreeMap::from([(partition.to_string(), vec![name.to_string()])]);
+            CleanerPlan::new(base, "KEEP_LATEST_COMMITS", &files, None, "", &[])
+        };
+        for (partition, name) in [("", "f"), ("p=1/q=a%20b", "f")] {
+            for base in [format!("file:{base}"), format!("file://{base}/")] {
+                let files = files_of_plan(&table, &plan(&base, partition, name)).unwrap();
+                assert_eq!(files, [(partition.to_string(), name.to_string())]);
+            }
+        }
+        let inside = format!("file:{base}");
+        for (base, partition, name) in [
+            ("file:/elsewhere", "p", "f"),
+            (&inside, "../other", "f"),
+            (&inside, "p/..", "f"),
+            (&inside, "p", ".."),
+            (&inside, "p", ""),
+            (&inside, "/p", "f"),
+            (&inside, ".hoodie/timeline", "f"),
+        ] {
+            let result = files_of_plan(&table, &plan(base, partition, name));
+            assert!(
+                matches!(result, Err(CoreError::Unsupported(_))),
+                "{base} {partition} {name}: {result:?}"
+            );
+        }
+        // The partition a file is listed under is where the metadata table drops
+        // it from, so it has to be the file's own.
+        let mismatched = plan(&format!("{inside}/p2"), "p1", "f");
+        assert!(files_of_plan(&table, &mismatched).is_err());
+    }
+
+    /// The plan is stored only against the timeline it was made from. Commits may
+    /// come and go: those that complete later only leave more to clean.
+    #[tokio::test]
+    async fn test_clean_is_requested_only_on_the_planned_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = table_in(dir.path()).await;
+        let timeline = dir.path().join(".hoodie/timeline");
+        let requested = || {
+            let files = std::fs::read_dir(&timeline).unwrap();
+            files
+                .filter(|e| {
+                    let name = e.as_ref().unwrap().file_name();
+                    name.to_string_lossy().ends_with(".clean.requested")
+                })
+                .count()
+        };
+        let plan = CleanerPlan::new("file:/t", "", &BTreeMap::new(), None, "", &[]);
+        for name in [
+            "20240101000000001.savepoint.inflight",
+            "20240101000000001_20240101000000002.savepoint",
+            "20240101000000003.clean.requested",
+            "20240101000000003_20240101000000004.clean",
+            "20240101000000003.rollback.requested",
+            "20240101000000003.restore.requested",
+            "20240101000000003.compaction.requested",
+            "20240101000000003.logcompaction.requested",
+            "20240101000000003.clustering.requested",
+            "20240101000000003_20240101000000004.replacecommit",
+        ] {
+            let planned_from = reload_timeline(&mut table).await.unwrap();
+            std::fs::write(timeline.join(name), b"").unwrap();
+            let before = requested();
+            let stored = request_clean(&table, &plan, &planned_from).await.unwrap();
+            assert_eq!(stored, None, "{name}");
+            assert_eq!(requested(), before, "{name}");
+            std::fs::remove_file(timeline.join(name)).unwrap();
+        }
+        let planned_from = reload_timeline(&mut table).await.unwrap();
+        for name in [
+            "20240101000000001.inflight",
+            "20240101000000001.commit.requested",
+            "20240101000000002_20240101000000003.commit",
+            "20240101000000004.deltacommit.inflight",
+        ] {
+            std::fs::write(timeline.join(name), b"").unwrap();
+        }
+        let stored = request_clean(&table, &plan, &planned_from).await.unwrap();
+        assert!(stored.is_some());
+        assert_eq!(requested(), 1);
     }
 }
