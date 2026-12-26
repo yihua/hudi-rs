@@ -207,20 +207,23 @@ impl TimelineView {
     /// completion times of the log files the plans cannot place, and only the
     /// history files whose names cover those instants (and every file whose
     /// name lists the newer instant first).
+    ///
+    /// Returns the partition path and id of each file group with a log file that
+    /// neither could place, which stays in the slice it was listed in.
     pub(crate) async fn place_archived_log_files<'a>(
         &self,
         file_groups: impl IntoIterator<Item = &'a mut FileGroup>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, String)>> {
         let (Some(reader), Some(boundary)) = (&self.log_placement, &self.earliest_active_instant)
         else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let mut file_groups: Vec<&mut FileGroup> = file_groups
             .into_iter()
             .filter(|fg| fg.archived_log_files_to_place(boundary).next().is_some())
             .collect();
         if file_groups.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         // Plans are read in rounds, each compaction only once some log file
@@ -257,6 +260,7 @@ impl TimelineView {
                 }
             }
         }
+        let mut unplaced = Vec::new();
         if !undecided.is_empty() {
             let requested: BTreeSet<String> = undecided
                 .iter()
@@ -271,13 +275,19 @@ impl TimelineView {
                 {
                     let slice = slice.to_string();
                     moves.push((index, log_file, slice));
+                } else {
+                    let file_group = &file_groups[index];
+                    unplaced.push((
+                        file_group.partition_path.clone(),
+                        file_group.file_id.clone(),
+                    ));
                 }
             }
         }
         for (index, log_file, slice) in moves {
             file_groups[index].move_log_file(&log_file, &slice);
         }
-        Ok(())
+        Ok(unplaced)
     }
 
     #[cfg(test)]
