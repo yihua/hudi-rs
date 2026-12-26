@@ -71,4 +71,11 @@ Requirements (all local, no downloads):
 Run: `make parity` (sets `HUDI_SPARK_PARITY=1`; without it the tests no-op so
 regular CI is unaffected).
 
+Pass test arguments with `PARITY_ARGS`, for example one scenario:
+`make parity PARITY_ARGS=parity_k_rs_compaction_spark_interop`. On Spark 3.5, leave out the
+Variant scenario: `make parity PARITY_ARGS='--skip rs_writes_spark_reads_variant'`.
+
+CI runs the suite this way every night on `main`, and on pull requests that change the code it
+covers ([`spark-parity.yml`](../../.github/workflows/spark-parity.yml)).
+
 With Spark 4.1+ and a matching Hudi bundle, the suite also checks native unshredded and shredded Variant appends, SQL nulls and Java commit metadata.
