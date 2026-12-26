@@ -89,14 +89,14 @@ fn ensure_savepoints_writable(table: &Table) -> Result<()> {
     crate::write::ensure_writable_table_version(table)
 }
 
-async fn ensure_every_file_is_listed(table: &Table) -> Result<()> {
+pub(crate) async fn ensure_every_file_is_listed(table: &Table, operation: &str) -> Result<()> {
     let options = table.hudi_configs.as_options();
     if options
         .get(MULTIPLE_BASE_FILE_FORMATS_KEY)
         .is_some_and(|enabled| enabled.eq_ignore_ascii_case("true"))
     {
         return Err(CoreError::Unsupported(format!(
-            "Cannot savepoint a table with {MULTIPLE_BASE_FILE_FORMATS_KEY}=true"
+            "Cannot {operation} a table with {MULTIPLE_BASE_FILE_FORMATS_KEY}=true"
         )));
     }
     let Some(earliest) = &table.timeline.earliest_active_instant else {
@@ -105,7 +105,7 @@ async fn ensure_every_file_is_listed(table: &Table) -> Result<()> {
     let history = lsm_tree::history_dir(&table.hudi_configs);
     if lsm_tree::has_archived_after(&table.file_system_view.storage, &history, earliest).await? {
         return Err(CoreError::Unsupported(format!(
-            "Cannot savepoint: instants requested after {earliest} are archived while it is still \
+            "Cannot {operation}: instants requested after {earliest} are archived while it is still \
              active. Archive it first, after deleting its savepoint if it has one"
         )));
     }
@@ -131,16 +131,22 @@ fn active_files_of(files: &[FileMetadata], action: &Action) -> Vec<Instant> {
 pub(crate) async fn list_savepoints(table: &Table) -> Result<Vec<Savepoint>> {
     let instants = &table.timeline.listed.savepoints;
     bounded_in_order(instants, TIMELINE_READ_CONCURRENCY, |instant| async move {
-        let bytes = table.timeline.load_instant_bytes(instant).await?;
-        let metadata = SavepointMetadata::from_avro_bytes(&bytes).map_err(|e| {
-            CoreError::Timeline(format!(
-                "Failed to read savepoint {}: {e}",
-                instant.file_name()
-            ))
-        })?;
-        Ok(Savepoint::new(instant, metadata))
+        Ok(Savepoint::new(
+            instant,
+            load_savepoint(table, instant).await?,
+        ))
     })
     .await
+}
+
+pub(crate) async fn load_savepoint(table: &Table, instant: &Instant) -> Result<SavepointMetadata> {
+    let bytes = table.timeline.load_instant_bytes(instant).await?;
+    SavepointMetadata::from_avro_bytes(&bytes).map_err(|e| {
+        CoreError::Timeline(format!(
+            "Failed to read savepoint {}: {e}",
+            instant.file_name()
+        ))
+    })
 }
 
 fn validate_savepoint_target<'a>(
@@ -213,28 +219,10 @@ async fn ensure_not_being_undone(
     instant_time: &str,
     timeline_files: &[FileMetadata],
 ) -> Result<()> {
-    let listing = timeline_listing(timeline_files);
-    let restores: Vec<String> = listing
-        .pending
-        .iter()
-        .filter(|pending| pending.action == "restore")
-        .map(|pending| pending.timestamp.clone())
-        .collect();
-    let mut undone = pending_rollback_targets(table, listing).await?;
-    for restore in restores {
-        let path = format!(
-            "{}/{restore}.restore.requested",
-            append::timeline_dir(table)
-        );
-        let plan = table.file_system_view.storage.get_file_data(&path).await?;
-        let plan = RestorePlan::from_avro_bytes(&plan)
-            .map_err(|e| CoreError::Timeline(format!("Failed to read {path}: {e}")))?;
-        let instants = plan.instants_to_rollback.into_iter();
-        undone.extend(instants.map(|instant| instant.commit_time));
-    }
-    match undone
-        .iter()
-        .find(|undone| undone.as_str() <= instant_time && view.is_committed(undone))
+    match commits_being_undone(table, view, timeline_files)
+        .await?
+        .into_iter()
+        .find(|undone| undone.as_str() <= instant_time)
     {
         Some(undone) => Err(CoreError::InvalidValue(format!(
             "Cannot savepoint {instant_time}: a rollback or restore that undoes commit {undone} \
@@ -242,6 +230,40 @@ async fn ensure_not_being_undone(
         ))),
         None => Ok(()),
     }
+}
+
+pub(crate) async fn commits_being_undone(
+    table: &Table,
+    view: &TimelineView,
+    timeline_files: &[FileMetadata],
+) -> Result<Vec<String>> {
+    let listing_of = |action: &str| {
+        let files: Vec<FileMetadata> = timeline_files
+            .iter()
+            .filter(|file| file.name.split('.').nth(1) == Some(action))
+            .cloned()
+            .collect();
+        timeline_listing(&files)
+    };
+    let mut undone = pending_rollback_targets(table, listing_of("rollback")).await?;
+    for restore in listing_of("restore").pending {
+        let path = format!(
+            "{}/{}.restore.requested",
+            append::timeline_dir(table),
+            restore.timestamp
+        );
+        let plan = table.file_system_view.storage.get_file_data(&path).await?;
+        let plan = RestorePlan::from_avro_bytes(&plan)
+            .map_err(|e| CoreError::Timeline(format!("Failed to read {path}: {e}")))?;
+        let instants = plan.instants_to_rollback.into_iter();
+        undone.extend(instants.map(|instant| instant.commit_time));
+    }
+    let mut undone: Vec<String> = undone
+        .into_iter()
+        .filter(|undone| view.is_committed(undone))
+        .collect();
+    undone.sort_unstable();
+    Ok(undone)
 }
 
 fn is_undo(action: &str) -> bool {
@@ -286,7 +308,7 @@ fn ensure_completed_in_requested_order(
     }
 }
 
-fn file_group_and_instant(name: &str) -> Result<(String, String)> {
+pub(crate) fn file_group_and_instant(name: &str) -> Result<(String, String)> {
     if name.starts_with('.') {
         let file = LogFile::from_str(name)?;
         Ok((file.file_id, file.delta_commit_time))
@@ -300,10 +322,15 @@ fn file_names<'a>(slices: impl IntoIterator<Item = &'a FileSlice>) -> HashMap<St
     let mut files: HashMap<String, Vec<String>> = HashMap::new();
     for slice in slices {
         let names = files.entry(slice.partition_path.clone()).or_default();
-        names.extend(slice.base_file.iter().map(BaseFile::file_name));
-        names.extend(slice.log_files.iter().map(|log_file| log_file.file_name()));
+        names.extend(slice_file_names(slice));
     }
     files
+}
+
+pub(crate) fn slice_file_names(slice: &FileSlice) -> impl Iterator<Item = String> + '_ {
+    let base = slice.base_file.iter().map(BaseFile::file_name);
+    let logs = slice.log_files.iter().map(|log_file| log_file.file_name());
+    base.chain(logs)
 }
 
 async fn cleans_after(
@@ -545,7 +572,7 @@ async fn plan_savepoint(table: &mut Table, options: &SavepointOptions) -> Result
         .reload_completed_commits_from(Some(listed))
         .await?;
     table.clear_read_caches();
-    ensure_every_file_is_listed(table).await?;
+    ensure_every_file_is_listed(table, "savepoint").await?;
     let instant_time = match &options.instant_time {
         Some(instant_time) => instant_time.clone(),
         None => table.timeline.get_latest_commit_time()?,

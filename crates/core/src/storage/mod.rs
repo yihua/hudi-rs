@@ -784,6 +784,19 @@ impl Storage {
         Ok(ObjPath::from_url_path(obj_url.path())?)
     }
 
+    pub(crate) fn keeps_path_as_written(&self, relative_path: &str) -> bool {
+        let (Ok(base), Ok(resolved)) = (
+            self.relative_obj_path(""),
+            self.relative_obj_path(relative_path),
+        ) else {
+            return false;
+        };
+        let parts: Option<Vec<String>> = resolved
+            .prefix_match(&base)
+            .map(|parts| parts.map(|part| part.as_ref().to_string()).collect());
+        parts.is_some_and(|parts| parts.join("/") == relative_path)
+    }
+
     /// Write bytes to a path relative to the table base path.
     ///
     /// On a cloud store, a file of [`MULTIPART_PUT_MIN_SIZE`] or more is
