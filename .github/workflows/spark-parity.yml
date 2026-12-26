@@ -29,13 +29,11 @@ on:
     branches:
       - main
     paths:
-      - 'crates/core/src/file_group/**'
-      - 'crates/core/src/metadata/**'
-      - 'crates/core/src/table/**'
-      - 'crates/core/src/timeline/**'
-      - 'crates/core/src/write/**'
-      - 'crates/core/tests/spark_parity_tests.rs'
+      - 'crates/core/**'
       - 'scripts/parity/**'
+      - 'Cargo.toml'
+      - 'Makefile'
+      - 'build-wrapper.sh'
       - '.github/workflows/spark-parity.yml'
 
 permissions:
@@ -68,7 +66,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler clang libclang-dev
+          sudo apt-get install -y clang libclang-dev
 
       # The PySpark package holds a complete Spark distribution.
       - name: Install Spark
