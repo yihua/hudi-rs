@@ -25,12 +25,12 @@
 | Archive old timeline instants | automatic on every write | 0.6.0 |
 | Roll back a failed write | automatic on a [later write](#failed-writes) | 0.6.0 |
 | Compact the metadata table | automatic | 0.6.0 |
-| Clean old file versions | not yet | |
+| Clean old file versions | `clean()`, `plan_clean()` | 0.9.0 |
 | Pin a commit against cleaning | `create_savepoint()`, `delete_savepoint()` | 0.9.0 |
 | Clustering | not yet | |
 
 Tables hudi-rs writes are Hudi tables like any other, so Spark can run the services hudi-rs
-does not have yet (cleaning, clustering) on them.
+does not have yet (clustering) on them.
 
 While a clustering Spark scheduled is pending, an upsert, update, delete or overwrite that would
 change a file group in its plan is refused, as Spark refuses it: running the clustering would drop
@@ -130,9 +130,8 @@ archive. Set `hoodie.archive.automatic` to `"false"` to skip archival on write e
 completed commits on the active timeline past `hoodie.keep.max.commits`. Archival stops earlier in four cases:
 
 - At the earliest replace commit, which `overwrite()`, `dynamic_partition_overwrite()` and
-  Spark clustering write. hudi-rs has no cleaner to delete the files a replace commit retires,
-  so once a table has one, its active timeline keeps growing until Spark cleans and archives
-  the table.
+  Spark clustering write, also once `clean()` deleted the files it retired. So once a table has
+  one, its active timeline keeps growing until Spark cleans and archives the table.
 - Before a write that is still pending, keeping the last completed commit before it.
 - At a savepoint.
 - With a metadata table, at the first commit that completed after that table's latest completed
@@ -170,17 +169,71 @@ storing its data file, the file stays on storage without a commit, and it reads 
 once the active timeline starts after it, as when the crashed append was the table's first
 write.
 
-## Cleaning old file versions (not yet)
+## Clean old file versions
 
-hudi-rs does not clean yet: updates, deletes, overwrites and compactions leave the replaced
-Parquet and log files on storage, so storage grows with every rewrite and every past commit
-stays readable with [time travel](time-travel.md). To reclaim the space, run Hudi's
-cleaner from Spark on the table.
+Updates, deletes, overwrites and compactions leave the replaced Parquet and log files on
+storage. `clean()` deletes those that `hoodie.clean.policy` no longer retains, and
+`plan_clean()` returns what a new clean would delete, without deleting anything. Nothing
+cleans automatically, so call `clean()` after writes, as often as storage should shrink.
+Table versions 8 and 9 can be cleaned.
+
+| `hoodie.clean.policy` | Keeps | Retention config (default) |
+|---|---|---|
+| `KEEP_LATEST_COMMITS` (default) | what a read as of each of the last N commits needs | `hoodie.clean.commits.retained` (10) |
+| `KEEP_LATEST_BY_HOURS` | what a read as of each commit of the last N hours needs | `hoodie.clean.hours.retained` (24) |
+| `KEEP_LATEST_FILE_VERSIONS` | the last N versions of each file | `hoodie.clean.fileversions.retained` (3) |
+
+```python
+trips = HudiTable.create(
+    f"{base}/cleaned",
+    record_key="uuid",
+    hudi_options={"hoodie.clean.commits.retained": "2"},
+)
+for fare in [1.0, 2.0, 3.0, 4.0, 5.0]:
+    trips.upsert(pa.table({"uuid": ["a"], "fare": [fare]}))
+
+plan = trips.plan_clean()
+print({partition: len(names) for partition, names in plan.files_to_delete.items()})
+
+for cleaned in trips.clean():
+    print({partition: len(names) for partition, names in cleaned.files_deleted.items()})
+print(trips.clean())
+```
+
+```text
+{'': 2}
+{'': 2}
+[]
+```
+
+- A clean that stops halfway stays pending on the timeline. The next `clean()` finishes it, as
+  it does one that Spark left, with the plan stored then: neither the policy set now nor
+  `plan_clean()` tells what it deletes. It plans no new clean; call it again for that.
+- `clean()` refuses to finish a pending clean that would delete a file the table may need
+  since, because of a savepoint, a rollback, or a pending compaction or clustering. Do not
+  finish such a clean in Spark, which would delete the file; the error says what to do. It
+  also refuses one from Spark that deletes partition directories or the source files of a
+  bootstrap; let Spark finish that one.
+- The latest version of a file stays unless an overwrite or a clustering replaced the file.
+  The files of a [savepoint](#savepoints) and those a pending compaction or clustering reads
+  stay too. `plan.files_kept_by_savepoints` lists what only a savepoint keeps.
+- A read in progress, or one through a handle opened earlier, can fail after a clean, **or
+  return fewer rows without an error**. Retain enough commits for the longest read, and open a
+  new handle after another one cleaned. As for every write, no other process may write to the
+  table meanwhile.
+- [Time travel](time-travel.md#limits) to a commit before the `earliest_commit_to_retain` of
+  the latest clean, or of one that stopped halfway, fails. `KEEP_LATEST_FILE_VERSIONS` records no such commit, and a read as of
+  an older commit can then miss rows. A longer retention does not bring back files that an
+  earlier clean deleted.
+- An incremental read with an `end_timestamp` before the latest commit **can miss rows without
+  an error** once a clean has deleted files of its window. Retain enough commits for the
+  oldest window you still read.
+- Partition directories stay, also those left without a file.
 
 ## Savepoints
 
-A savepoint pins the files of one completed commit, so that Spark's cleaner keeps them and
-Spark's `CALL rollback_to_savepoint` can restore the table to that commit. Table versions 8
+A savepoint pins the files of one completed commit, so that `clean()` and Spark's cleaner keep
+them and Spark's `CALL rollback_to_savepoint` can restore the table to that commit. Table versions 8
 and 9 take savepoints.
 
 ```python
@@ -212,7 +265,7 @@ The `create_savepoint` docstring lists every refusal. What to know before using 
 - Do not create a savepoint while Spark cleans the table. A clean planned before the savepoint
   can still delete its files.
 - Spark's cleaner can delete the whole directory of a dropped partition, savepointed files
-  included.
+  included. `clean()` does not.
 - Before restoring to a savepoint, delete the savepoints of later commits. Otherwise Spark
   rolls back the commits after the latest savepoint, then fails and refuses writes. To
   recover, delete the later savepoints and run the same restore again.

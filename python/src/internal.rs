@@ -29,7 +29,7 @@ use arrow::pyarrow::{FromPyArrow, IntoPyArrow, Table as ArrowTable, ToPyArrow};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions, RecordBatchReader};
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::From;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -60,7 +60,7 @@ use hudi::table::{CompactionResult, Savepoint, SavepointOptions};
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
-use hudi::write::{CommitOptions, StartCommitOptions, WriteOperationType};
+use hudi::write::{CleanPlan, CleanResult, CommitOptions, StartCommitOptions, WriteOperationType};
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
 use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
@@ -2282,6 +2282,80 @@ impl HudiTable {
         Ok(instants)
     }
 
+    /// Plan a clean and delete nothing: the files ``hoodie.clean.policy`` no longer
+    /// retains, and those only a savepoint keeps.
+    ///
+    /// The policies and their retentions are those of Java:
+    ///
+    /// - ``KEEP_LATEST_COMMITS`` (default) with ``hoodie.clean.commits.retained`` (10)
+    /// - ``KEEP_LATEST_BY_HOURS`` with ``hoodie.clean.hours.retained`` (24)
+    /// - ``KEEP_LATEST_FILE_VERSIONS`` with ``hoodie.clean.fileversions.retained`` (3)
+    ///
+    /// With no policy set and only one of the retentions, its policy applies. The latest
+    /// version of a file stays unless an overwrite or a clustering replaced the file, and so
+    /// does every file a pending compaction or clustering reads.
+    ///
+    /// The plan is made from the current timeline, whatever this handle listed. It is that
+    /// of a new clean: while one is pending, :meth:`clean` deletes the files of its stored
+    /// plan instead, whatever the policy is now, so an empty plan here does not mean that
+    /// nothing will be deleted.
+    ///
+    /// Returns:
+    ///     HudiCleanPlan: The files, by partition path.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If the policy is unknown or a retention is not a whole number
+    ///         above 0; while a rollback or restore of a completed commit is pending; if
+    ///         a pending compaction or clustering, or a file hudi-rs cannot place, keeps
+    ///         a replaced file from being deleted; if the table is on a version this writer
+    ///         does not write, has several base file formats, or has commits archived after
+    ///         a still active one; or if
+    ///         ``hoodie.clean.max.commits.to.clean``, a ``hoodie.clean.partition.filter``
+    ///         option or ``hoodie.clean.delete.bootstrap.base.file`` is not at its default.
+    fn plan_clean(&self, py: Python) -> PyResult<HudiCleanPlan> {
+        let plan = py.detach(|| {
+            rt().block_on(self.inner.plan_clean())
+                .map_err(PythonError::from)
+        })?;
+        Ok(HudiCleanPlan::from(plan))
+    }
+
+    /// Plan a clean as :meth:`plan_clean` does, and delete its files from storage and from
+    /// the metadata table. When the timeline holds pending cleans, from a run that stopped
+    /// halfway here or in Spark, finish those, each with the plan it was stored with, and
+    /// plan none.
+    ///
+    /// Nothing cleans automatically: call this after writes, as often as storage should
+    /// shrink. The clean is stored as Java stores it, so Spark can finish it and reads its
+    /// result. Partition directories stay, also those left without a file.
+    ///
+    /// A read in progress, or one through a handle opened earlier, fails when a file it needs
+    /// is deleted, or misses its rows without an error when the handle lists storage after
+    /// the clean. Retain enough commits for the longest read, and open a new handle after a
+    /// clean by another one. As for every write, no other process may write to the table
+    /// meanwhile.
+    ///
+    /// While this is the latest clean, or stopped halfway, a read as of a commit before its
+    /// ``earliest_commit_to_retain`` is refused. ``KEEP_LATEST_FILE_VERSIONS`` records no
+    /// such commit, also when an earlier clean did, and a read as of an older commit can
+    /// then miss rows.
+    ///
+    /// Returns:
+    ///     List[HudiCleanResult]: The cleans completed; empty when there is nothing to
+    ///     delete.
+    ///
+    /// Raises:
+    ///     HudiCoreError: As :meth:`plan_clean`; if the table is set up for concurrent
+    ///         writers, or this writer does not maintain its metadata table; if a pending
+    ///         clean deletes a file the table may need since, because of a savepoint, a
+    ///         rollback, or a pending compaction or clustering, or holds a plan this writer
+    ///         does not run; or if the timeline keeps changing during the call. If a file
+    ///         cannot be deleted, the clean stays pending; call this again.
+    fn clean(&mut self, py: Python) -> PyResult<Vec<HudiCleanResult>> {
+        let cleaned = py.detach(|| rt().block_on(self.inner.clean()).map_err(PythonError::from))?;
+        Ok(cleaned.into_iter().map(HudiCleanResult::from).collect())
+    }
+
     /// Savepoint a completed commit, so that Java's cleaner keeps its file slices,
     /// timeline archival stops at it, and Spark can restore the table to it
     /// (``CALL rollback_to_savepoint``). The savepoint is stored as Java stores it,
@@ -2366,6 +2440,102 @@ impl HudiTable {
         })?;
         Ok(())
     }
+}
+
+/// What a new clean would delete, from :meth:`HudiTable.plan_clean`, by partition path.
+///
+/// Attributes:
+///     earliest_commit_to_retain (Optional[str]): Requested time of the earliest commit
+///         this plan retains the files of. An earlier clean may have deleted some of them.
+///         ``None`` under ``KEEP_LATEST_FILE_VERSIONS``, or when too few commits completed
+///         for anything to be cleaned.
+///     files_to_delete (Dict[str, List[str]]): Names of the files to delete, sorted.
+///     files_kept_by_savepoints (Dict[str, List[str]]): Names of the files that would be
+///         deleted but for a savepoint, sorted.
+#[cfg(not(tarpaulin_include))]
+#[pyclass(frozen, eq, get_all)]
+#[derive(PartialEq)]
+pub struct HudiCleanPlan {
+    earliest_commit_to_retain: Option<String>,
+    files_to_delete: BTreeMap<String, Vec<String>>,
+    files_kept_by_savepoints: BTreeMap<String, Vec<String>>,
+}
+
+impl From<CleanPlan> for HudiCleanPlan {
+    fn from(from: CleanPlan) -> Self {
+        Self {
+            earliest_commit_to_retain: from.earliest_commit_to_retain,
+            files_to_delete: from.files_to_delete,
+            files_kept_by_savepoints: from.files_kept_by_savepoints,
+        }
+    }
+}
+
+/// A clean that completed, from :meth:`HudiTable.clean`.
+///
+/// Attributes:
+///     instant_time (str): Requested time of the clean.
+///     earliest_commit_to_retain (Optional[str]): Requested time of the earliest commit
+///         this clean retained the files of. An earlier clean may have deleted some of
+///         them. ``None`` under ``KEEP_LATEST_FILE_VERSIONS``.
+///     files_deleted (Dict[str, List[str]]): Names of the files deleted, by partition
+///         path, sorted. A file that was already gone is among them.
+#[cfg(not(tarpaulin_include))]
+#[pyclass(frozen, eq, get_all)]
+#[derive(PartialEq)]
+pub struct HudiCleanResult {
+    instant_time: String,
+    earliest_commit_to_retain: Option<String>,
+    files_deleted: BTreeMap<String, Vec<String>>,
+}
+
+impl From<CleanResult> for HudiCleanResult {
+    fn from(from: CleanResult) -> Self {
+        Self {
+            instant_time: from.instant_time,
+            earliest_commit_to_retain: from.earliest_commit_to_retain,
+            files_deleted: from.files_deleted,
+        }
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+#[pymethods]
+impl HudiCleanPlan {
+    fn __repr__(&self) -> String {
+        format!(
+            "HudiCleanPlan(earliest_commit_to_retain={}, files_to_delete={}, files_kept_by_savepoints={})",
+            optional_repr(&self.earliest_commit_to_retain),
+            count_files(&self.files_to_delete),
+            count_files(&self.files_kept_by_savepoints),
+        )
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+#[pymethods]
+impl HudiCleanResult {
+    fn __repr__(&self) -> String {
+        format!(
+            "HudiCleanResult(instant_time='{}', earliest_commit_to_retain={}, files_deleted={})",
+            self.instant_time,
+            optional_repr(&self.earliest_commit_to_retain),
+            count_files(&self.files_deleted),
+        )
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+fn optional_repr(value: &Option<String>) -> String {
+    value
+        .as_ref()
+        .map_or_else(|| "None".to_string(), |v| format!("'{v}'"))
+}
+
+#[cfg(not(tarpaulin_include))]
+fn count_files(by_partition: &BTreeMap<String, Vec<String>>) -> String {
+    let files: usize = by_partition.values().map(Vec::len).sum();
+    format!("<{files} files in {} partitions>", by_partition.len())
 }
 
 /// A completed savepoint, from :meth:`HudiTable.create_savepoint` or

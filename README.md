@@ -725,6 +725,21 @@ let result = mor.compact().await?;
 println!("{} {} {}", result.num_file_groups, result.num_log_files, result.num_writes);
 ```
 
+### Cleaning
+
+`clean()` deletes the file versions that `hoodie.clean.policy` no longer retains; by default
+those only commits before the last 10 need. `plan_clean()` returns what a new clean would delete,
+without deleting anything. The policies, their retentions and the clean on the timeline are those of
+Java Hudi. Spark reads and finishes the cleans of hudi-rs, and hudi-rs those of Spark, except that it
+refuses to finish one that deletes partition directories. Nothing cleans automatically. Read
+the [maintenance guide](https://github.com/apache/hudi-rs/blob/main/docs/python/maintenance.md#clean-old-file-versions)
+for the effect on readers and time travel.
+
+```python
+table.plan_clean().files_to_delete  # what a new clean would delete, by partition path
+table.clean()  # the cleans completed; empty when there was nothing to delete
+```
+
 ### Savepoints
 
 A savepoint pins the files of one completed commit, so that Spark's cleaner keeps them and
