@@ -583,6 +583,31 @@ impl FileSystemView {
             .boxed())
     }
 
+    pub(crate) async fn get_all_file_groups(
+        &self,
+        timeline_view: &TimelineView,
+        metadata_table: Option<MetadataListing<'_>>,
+    ) -> Result<(Vec<FileGroup>, HashSet<(String, String)>)> {
+        let mut file_groups: Vec<FileGroup> = self
+            .load_file_groups(
+                &PartitionPruner::empty(),
+                &FilePruner::empty(),
+                &Schema::empty(),
+                timeline_view,
+                metadata_table.map(|listing| listing.files),
+                metadata_table,
+                None,
+            )
+            .await?
+            .into_iter()
+            .flat_map(|(_, file_groups)| file_groups)
+            .collect();
+        let undecided = timeline_view
+            .place_archived_log_files(&mut file_groups)
+            .await?;
+        Ok((file_groups, undecided.into_iter().collect()))
+    }
+
     /// The file slices of the partition at `partition_path`, from `listed` or
     /// else listed from storage, without first discovering the table's
     /// partitions: one listing where discovery takes three. A metadata table's

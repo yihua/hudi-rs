@@ -103,20 +103,45 @@ struct ClusteringPlanInput {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct ClusteringGroupInput {
-    slices: Option<Vec<ClusteringSliceInput>>,
+    slices: Option<Vec<ClusteringSlice>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct ClusteringSliceInput {
+pub(crate) struct ClusteringSlice {
+    data_file_path: Option<String>,
+    delta_file_paths: Option<Vec<String>>,
     file_id: Option<String>,
-    partition_path: Option<String>,
+    pub partition_path: Option<String>,
+}
+
+impl ClusteringSlice {
+    /// The names of the slice's base and log files.
+    pub fn file_names(&self) -> impl Iterator<Item = &str> {
+        self.data_file_path
+            .iter()
+            .chain(self.delta_file_paths.iter().flatten())
+            .map(|path| path.rsplit('/').next().unwrap_or(path))
+            .filter(|name| !name.is_empty())
+    }
 }
 
 impl HoodieRequestedReplaceMetadata {
     /// The (partition path, file id) of every file slice the clustering plan
     /// reads. Refused when there is no plan or a slice does not name both.
     pub fn clustering_file_groups(&self) -> Result<Vec<(String, String)>> {
+        self.clustering_slices()?
+            .into_iter()
+            .map(|slice| match (slice.partition_path, slice.file_id) {
+                (Some(partition), Some(file_id)) => Ok((partition, file_id)),
+                _ => Err(CoreError::CommitMetadata(
+                    "a clustering plan slice names no partition path or file id".to_string(),
+                )),
+            })
+            .collect()
+    }
+
+    pub(crate) fn clustering_slices(&self) -> Result<Vec<ClusteringSlice>> {
         let plan = self
             .clustering_plan
             .clone()
@@ -129,7 +154,6 @@ impl HoodieRequestedReplaceMetadata {
         // is a plan this crate cannot tell the coverage of either.
         let missing =
             |what: &str| CoreError::CommitMetadata(format!("a clustering plan has no {what}"));
-        let mut groups = Vec::new();
         let mut slices = Vec::new();
         for group in plan.input_groups.ok_or_else(|| missing("input groups"))? {
             slices.extend(
@@ -138,17 +162,7 @@ impl HoodieRequestedReplaceMetadata {
                     .ok_or_else(|| missing("slices in an input group"))?,
             );
         }
-        for slice in slices {
-            match (slice.partition_path, slice.file_id) {
-                (Some(partition), Some(file_id)) => groups.push((partition, file_id)),
-                _ => {
-                    return Err(CoreError::CommitMetadata(
-                        "a clustering plan slice names no partition path or file id".to_string(),
-                    ));
-                }
-            }
-        }
-        Ok(groups)
+        Ok(slices)
     }
 }
 

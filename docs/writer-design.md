@@ -480,6 +480,63 @@ although a commit after a still active one is archived, and leaves out that
 commit's files, as reads of the table leave out its rows. Finding it would take
 reading every history file.
 
+### 4.8 Cleaning
+
+#### Choosing the files
+
+`Table::plan_clean` lists every file group with all its slices, replaced groups included,
+and chooses the files as Java's `CleanPlanner` does, under its three policies and their
+config keys. Incremental planning is not implemented, so the listing is always a full one.
+
+**Earliest commit to retain** (Java `CleanerUtils.getEarliestCommitToRetain`):
+
+- `KEEP_LATEST_COMMITS`: the oldest of the last N completed commits, or none until more
+  than N have completed. A pending write, compaction, log compaction or clustering older
+  than that commit moves the bound to the last commit completed before it, because it may
+  have been planned from the slices current when it was requested.
+- `KEEP_LATEST_BY_HOURS`: the first commit within the last N hours. Pending instants do
+  not move it, as in Java.
+- `KEEP_LATEST_FILE_VERSIONS`: none.
+
+**Slices of a file group:**
+
+- By commits or hours: those older than the bound, except the latest slice and the newest
+  one below the bound, which a read as of the bound uses.
+- By file versions: all but the newest N. The slices a pending plan needs count as one.
+- A replaced file group goes whole once no retained commit reads it, and not at all
+  before. Under file versions it always goes.
+- A slice stays when a completed savepoint lists one of its files, and so does the slice a
+  pending compaction, log compaction or clustering reads, with every later one. A
+  clustering plan names slices by their files alone, so a slice is dated by its earliest
+  file. An insert overwrite leaves an empty plan, which protects nothing.
+
+The pending plans are read before the files are listed: a compaction or clustering that
+completes in between still protects its slices. Each action counts by itself, so a clean
+completed at the requested time of a clustering does not hide that clustering.
+
+**Differences from Java:**
+
+- A pending log compaction bounds the commits to retain.
+- Slices a pending clustering plan names stay, under all policies.
+- A file group stays whole when the slice of one of its log files is not known, or when a
+  file is read as part of it but does not match Java's name patterns, such as
+  `f_0-1-1_20240101000000000_backup.parquet`: it may be taken for the latest slice. A file
+  this crate cannot parse at all is not seen.
+- The slices a pending plan reads stay in a replaced file group too.
+- A partition directory left without a file is not planned for deletion.
+- A retention of zero is an error.
+- The hours count in the timeline's timezone. Java formats the cutoff in the JVM's, which
+  keeps too much or too little when the two differ.
+
+**Refused:** a table whose files cannot all be listed (§4.7); a completed savepoint whose
+file name is not one of the table's timeline layout, since the files it keeps are not
+known; a pending rollback or restore of a completed commit, since undoing that commit
+makes an older slice the latest one; a replaced file group that would go whole but for a
+pending plan, a stray file or an unplaced log file, since Java's archiver takes a clean
+past the replacecommit as proof that the group is gone, archives the replacecommit, and
+the group is read again; and the options in `UNSUPPORTED_OPTIONS`, when they
+are not at their default.
+
 ## 5. Metadata table
 
 The MDT is a MOR table at `.hoodie/metadata` (HFile base files, HFile-block
@@ -619,6 +676,7 @@ Colocated unit tests plus dedicated integration suites under
 | `table_write_rollback_tests.rs` | Marker writing, eager rollback of failed writes, orphan MDT cleanup, rollback plan/metadata files. |
 | `table_write_archival_tests.rs` | LSM archival trigger/layout (`manifest_N`, `_version_`, level-0 parquet), reads spanning archived instants, MDT archival skip. |
 | `table_write_savepoint_tests.rs` | Savepoint file lists (COW, MOR, across compaction and overwrite, metadata table on and off), refused commits, delete and recreate, crash leftovers, archival stopping at a savepoint. |
+| `table_write_clean_tests.rs` | Files each policy plans, and those savepoints, pending plans and stray files keep. |
 | `table_write_tv9_tests.rs` | Table-version 9 specifics: property keys, ordering fields, V2 stats encoding; tv8 byte-stability. |
 | `table_write_sizing_tests.rs` | Small-file packing, insert bucket assignment, parallel/sequential write equivalence. |
 | `table_read_tests.rs` | Read semantics against checked-in fixture tables, including completion-time incremental queries and manual-reader/table-read agreement. |
@@ -692,6 +750,7 @@ crates/core/src/write/
   rewrite/compaction.rs
                 MOR compaction: plan, merge workers, inline/async triggers
   markers.rs    marker files (timeline-server-based format)
+  clean.rs      plan cleans
   rollback.rs   eager rollback of failed writes
   archival.rs   LSM timeline archival
   savepoint.rs  create and delete savepoints

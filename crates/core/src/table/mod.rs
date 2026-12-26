@@ -40,7 +40,8 @@ pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{
-    AppendOptions, CompactionResult, Savepoint, SavepointOptions, UpsertOptions, WriteResult,
+    AppendOptions, CleanPlan, CompactionResult, Savepoint, SavepointOptions, UpsertOptions,
+    WriteResult,
 };
 pub use history::HistoryEntry;
 
@@ -54,6 +55,7 @@ use crate::config::table::{BaseFileFormatValue, HudiTableConfig, TableTypeValue}
 use crate::error::CoreError;
 use crate::expr::filter::{Filter, validate_fields_against_schemas};
 use crate::expr::variant::VariantScan;
+use crate::file_group::FileGroup;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::base_file::parquet::ParquetBaseFileReader;
 use crate::file_group::file_slice::FileSlice;
@@ -515,6 +517,41 @@ impl Table {
             drop(replaced);
         }
         Ok(Some((snapshot, column_stats)))
+    }
+
+    pub(crate) async fn all_file_groups(
+        &self,
+    ) -> Result<(Vec<FileGroup>, HashSet<(String, String)>)> {
+        let latest = self.timeline.get_latest_commit_time()?;
+        let timeline_view = self.timeline.create_view_as_of(&latest).await?;
+        let every_partition = PartitionPruner::new(&[], &Schema::empty(), &self.hudi_configs)?;
+        let metadata = match self.cached_metadata_snapshot() {
+            Some(snapshot) => Some(snapshot),
+            None => match self.open_metadata_table_for_plan().await {
+                Some(mdt) => self
+                    .read_metadata_snapshot(
+                        mdt,
+                        MetadataPartitionListings::default(),
+                        &every_partition,
+                        &FilePruner::empty(),
+                        true,
+                    )
+                    .await?
+                    .map(|(snapshot, _)| snapshot),
+                None => None,
+            },
+        };
+        let listing = metadata
+            .as_ref()
+            .map(|snapshot| crate::table::fs_view::MetadataListing {
+                table: &snapshot.table,
+                valid_instants: &snapshot.valid_instants,
+                files: &snapshot.files,
+                column_stats: None,
+            });
+        self.file_system_view
+            .get_all_file_groups(&timeline_view, listing)
+            .await
     }
 
     /// List the metadata table partitions a plan reads, which needs no read of
@@ -1257,6 +1294,41 @@ impl Table {
             Ok(result)
         })
         .await
+    }
+
+    /// Plan a clean and delete nothing: the files `hoodie.clean.policy` no
+    /// longer retains, and those only a savepoint keeps.
+    ///
+    /// The policy and its retention use Java's config keys and defaults:
+    /// `KEEP_LATEST_COMMITS` with `hoodie.clean.commits.retained` (10),
+    /// `KEEP_LATEST_BY_HOURS` with `hoodie.clean.hours.retained` (24), or
+    /// `KEEP_LATEST_FILE_VERSIONS` with `hoodie.clean.fileversions.retained` (3).
+    /// With no policy set and only one of the retentions, its policy applies.
+    /// The latest slice of a file group always stays unless the file group was
+    /// replaced, and so does every slice a pending compaction or clustering reads.
+    /// A file group that a stray file is read as part of stays whole, or fails the
+    /// plan when it was replaced and would be deleted.
+    ///
+    /// The plan is made from the current timeline, whatever this handle listed.
+    /// A clean another engine left pending is not taken into account. A pending
+    /// write only limits which commits `KEEP_LATEST_COMMITS` lets go, so a read or
+    /// write in progress may still use a file in the plan.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::InvalidValue`] on an unknown policy, a retention that is not a
+    /// whole number above 0, while a rollback or restore of a completed commit is
+    /// pending, or while a pending compaction or clustering, or a file this crate
+    /// cannot place, keeps a replaced file group from being deleted.
+    /// [`CoreError::Timeline`] when a pending plan or a savepoint cannot be read.
+    /// [`CoreError::Unsupported`] on a table version this writer does
+    /// not write, on a table whose files cannot all be listed (several base file
+    /// formats, or commits archived after one that is still active), and with
+    /// `hoodie.clean.max.commits.to.clean`, a `hoodie.clean.partition.filter`
+    /// option or `hoodie.clean.delete.bootstrap.base.file` set to anything but its
+    /// default.
+    pub async fn plan_clean(&self) -> Result<CleanPlan> {
+        boxed(crate::write::clean::plan_clean(&mut self.clone())).await
     }
 
     /// Savepoint a completed commit, so that Java's cleaner keeps its file

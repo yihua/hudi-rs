@@ -149,6 +149,7 @@ fn read_futures_are_send(table: &Table, reader: &FileGroupReader, slice: &FileSl
     assert_send(table.get_partition_schema());
     assert_send(table.get_history(None));
     assert_send(table.savepoints());
+    assert_send(table.plan_clean());
     assert_send(table.get_file_slices(&options));
     assert_send(table.get_file_slices_stream(&options));
     assert_send(table.create_file_group_reader_with_options(Some(&options), [("k", "v")]));
