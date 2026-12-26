@@ -92,6 +92,5 @@ jobs:
       - name: Build the parity tests
         run: cargo test -p hudi-core --test spark_parity_tests --no-run
 
-      # The Variant scenario needs Spark 4.1.
       - name: Run the parity tests
-        run: make parity PARITY_ARGS='--skip rs_writes_spark_reads_variant'
+        run: make parity

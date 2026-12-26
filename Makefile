@@ -228,4 +228,4 @@ bench-upsert-test: ## Run the upsert benchmark's harness tests (after benchmark/
 
 .PHONY: parity
 parity: ## Run Spark-in-the-loop parity tests (needs SPARK_HOME; see scripts/parity/README.md)
-	HUDI_SPARK_PARITY=1 ./build-wrapper.sh cargo test -p hudi-core --test spark_parity_tests -- --ignored --test-threads=1 --nocapture $(PARITY_ARGS)
+	HUDI_SPARK_PARITY=1 ./build-wrapper.sh cargo test -p hudi-core --test spark_parity_tests -- --ignored --test-threads=1 --nocapture
