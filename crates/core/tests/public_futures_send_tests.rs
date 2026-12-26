@@ -85,6 +85,7 @@ fn write_futures_are_send(table: &mut Table) {
     assert_send(table.append_with(vec![batch()], AppendOptions::default()));
     assert_send(table.compact());
     assert_send(table.await_compaction());
+    assert_send(table.clean());
     assert_send(table.create_savepoint(SavepointOptions::default()));
     assert_send(table.delete_savepoint("0"));
 }

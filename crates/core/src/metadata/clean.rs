@@ -17,12 +17,17 @@
  * under the License.
  */
 
-//! Reading a completed clean instant, and the plan of a clean.
+//! A completed clean instant, and the plan of a clean.
 
 use crate::Result;
+use crate::error::CoreError;
 use crate::metadata::decode_first_record;
-use serde::Deserialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+const CLEAN_VERSION: i32 = 2;
+
+const SAVEPOINTED_TIMESTAMPS: &str = "savepointed_timestamps";
 
 /// The fields of `HoodieCleanMetadata` this crate reads.
 ///
@@ -50,9 +55,9 @@ impl CleanMetadata {
     }
 }
 
-/// The fields of `HoodieCleanerPlan`, stored in `.clean.requested`, this crate
-/// reads.
-#[derive(Debug, Deserialize)]
+/// Java `HoodieCleanerPlan`, stored in `.clean.requested`. Plans of older
+/// versions lack some of the fields.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CleanerPlan {
     /// Version 1 plans name files here, version 2 plans in
@@ -68,16 +73,28 @@ pub(crate) struct CleanerPlan {
     /// Absent under `KEEP_LATEST_FILE_VERSIONS`.
     #[serde(default)]
     earliest_instant_to_retain: Option<ActionInstant>,
+    /// Requested time of the latest completed commit the plan was made from. A
+    /// later clean counts the commits since.
+    #[serde(default)]
+    last_completed_commit_timestamp: String,
+    #[serde(default)]
+    policy: String,
+    #[serde(default)]
+    version: Option<i32>,
+    #[serde(default)]
+    extra_metadata: Option<HashMap<String, String>>,
 }
 
-/// The field of `HoodieActionInstant` this crate reads.
-#[derive(Debug, Deserialize)]
+/// Java `HoodieActionInstant`.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 struct ActionInstant {
     timestamp: String,
+    action: String,
+    state: String,
 }
 
-/// The fields of `HoodieCleanFileInfo` this crate reads.
-#[derive(Debug, Deserialize)]
+/// Java `HoodieCleanFileInfo`.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CleanFileInfo {
     file_path: Option<String>,
@@ -88,6 +105,86 @@ struct CleanFileInfo {
 }
 
 impl CleanerPlan {
+    pub fn new(
+        base_uri: &str,
+        policy: &str,
+        files: &BTreeMap<String, Vec<String>>,
+        earliest_to_retain: Option<(&str, &str)>,
+        last_completed_commit: &str,
+        savepoints: &[&str],
+    ) -> Self {
+        let base_uri = base_uri.trim_end_matches('/');
+        let info = |partition: &str, name: &String| CleanFileInfo {
+            file_path: Some(if partition.is_empty() {
+                format!("{base_uri}/{name}")
+            } else {
+                format!("{base_uri}/{partition}/{name}")
+            }),
+            is_bootstrap_base_file: Some(false),
+        };
+        let files = files.iter().map(|(partition, names)| {
+            let names = names.iter().map(|name| info(partition, name)).collect();
+            (partition.clone(), names)
+        });
+        let mut extra_metadata = HashMap::new();
+        if !savepoints.is_empty() {
+            extra_metadata.insert(SAVEPOINTED_TIMESTAMPS.to_string(), savepoints.join(","));
+        }
+        Self {
+            files_to_be_deleted_per_partition: Some(HashMap::new()),
+            file_paths_to_be_deleted_per_partition: Some(files.collect()),
+            partitions_to_be_deleted: Some(Vec::new()),
+            earliest_instant_to_retain: earliest_to_retain.map(|(timestamp, action)| {
+                ActionInstant {
+                    timestamp: timestamp.to_string(),
+                    action: action.to_string(),
+                    state: "COMPLETED".to_string(),
+                }
+            }),
+            last_completed_commit_timestamp: last_completed_commit.to_string(),
+            policy: policy.to_string(),
+            version: Some(CLEAN_VERSION),
+            extra_metadata: Some(extra_metadata),
+        }
+    }
+
+    pub fn to_avro_bytes(&self) -> Result<Vec<u8>> {
+        use crate::schema::avsc::{encode_with_schema, hoodie_cleaner_plan_schema};
+        encode_with_schema(self, hoodie_cleaner_plan_schema()?)
+    }
+
+    pub fn completed_avro_bytes(&self, start_time: &str, millis: i64) -> Result<Vec<u8>> {
+        use crate::schema::avsc::{encode_with_schema, hoodie_clean_metadata_schema};
+        let mut partitions: BTreeMap<String, CleanedPartition> = BTreeMap::new();
+        for (partition, name) in self.deleted_files() {
+            let cleaned = partitions
+                .entry(partition.clone())
+                .or_insert_with(|| CleanedPartition {
+                    partition_path: partition,
+                    policy: self.policy.clone(),
+                    ..Default::default()
+                });
+            cleaned.delete_path_patterns.push(name.clone());
+            cleaned.success_delete_files.push(name);
+        }
+        let deleted: usize = partitions
+            .values()
+            .map(|partition| partition.success_delete_files.len())
+            .sum();
+        let metadata = CompletedClean {
+            start_clean_time: start_time.to_string(),
+            time_taken_in_millis: millis,
+            total_files_deleted: i32::try_from(deleted).unwrap_or(i32::MAX),
+            earliest_commit_to_retain: self.earliest_retained().unwrap_or_default().to_string(),
+            last_completed_commit_timestamp: self.last_completed_commit_timestamp.clone(),
+            partition_metadata: partitions,
+            version: CLEAN_VERSION,
+            bootstrap_partition_metadata: BTreeMap::new(),
+            extra_metadata: self.extra_metadata.clone().unwrap_or_default(),
+        };
+        encode_with_schema(&metadata, hoodie_clean_metadata_schema()?)
+    }
+
     pub fn from_avro_bytes(bytes: &[u8]) -> Result<Self> {
         decode_first_record(bytes, "cleaner plan")
     }
@@ -116,6 +213,34 @@ impl CleanerPlan {
         version_1.chain(version_2).collect()
     }
 
+    pub fn files_to_delete(&self) -> Result<Vec<(&str, String, &str)>> {
+        let refused = |what: &str| Err(CoreError::Unsupported(format!("the plan {what}")));
+        let version_1 = self.files_to_be_deleted_per_partition.iter().flatten();
+        if self.version != Some(CLEAN_VERSION)
+            || version_1.into_iter().any(|(_, files)| !files.is_empty())
+        {
+            return refused("is not of version 2");
+        }
+        if !self.deleted_partitions().is_empty() {
+            return refused("deletes partition directories");
+        }
+        let mut files = Vec::new();
+        let paths = self.file_paths_to_be_deleted_per_partition.iter().flatten();
+        for (partition, infos) in paths {
+            for info in infos {
+                match info.file_path.as_deref() {
+                    _ if info.is_bootstrap_base_file == Some(true) => {
+                        return refused("deletes bootstrap source files");
+                    }
+                    None => return refused("leaves out the path of a file"),
+                    Some(path) => files.push((partition.as_str(), file_name(path), path)),
+                }
+            }
+        }
+        files.sort_unstable();
+        Ok(files)
+    }
+
     pub fn earliest_retained(&self) -> Option<&str> {
         self.earliest_instant_to_retain
             .as_ref()
@@ -133,6 +258,31 @@ impl CleanerPlan {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompletedClean {
+    start_clean_time: String,
+    time_taken_in_millis: i64,
+    total_files_deleted: i32,
+    earliest_commit_to_retain: String,
+    last_completed_commit_timestamp: String,
+    partition_metadata: BTreeMap<String, CleanedPartition>,
+    version: i32,
+    bootstrap_partition_metadata: BTreeMap<String, CleanedPartition>,
+    extra_metadata: HashMap<String, String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CleanedPartition {
+    partition_path: String,
+    policy: String,
+    delete_path_patterns: Vec<String>,
+    success_delete_files: Vec<String>,
+    failed_delete_files: Vec<String>,
+    is_partition_deleted: bool,
+}
+
 fn file_name(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
@@ -140,7 +290,6 @@ fn file_name(path: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::error::CoreError;
     use apache_avro::types::Record;
     use apache_avro::{Schema, Writer};
 
@@ -198,6 +347,140 @@ pub(crate) mod tests {
             matches!(result, Err(CoreError::CommitMetadata(_))),
             "{result:?}"
         );
+    }
+
+    /// The one record of an Avro container, by its writer's schema.
+    fn record(bytes: &[u8]) -> (Schema, apache_avro::types::Value) {
+        let mut reader = apache_avro::Reader::new(bytes).unwrap();
+        let schema = reader.writer_schema().clone();
+        (schema, reader.next().unwrap().unwrap())
+    }
+
+    const JAVA_PLAN: &[u8] = include_bytes!("../../tests/data/clean/java_1_2_1.clean.requested");
+    const JAVA_CLEAN: &[u8] = include_bytes!("../../tests/data/clean/java_1_2_1.clean");
+
+    /// The plan and metadata of one clean Spark 3.5 with Hudi 1.2.1 ran, built
+    /// here from the same input: the same schema and the same values.
+    #[test]
+    fn test_plan_and_metadata_match_a_java_clean() {
+        let java = CleanerPlan::from_avro_bytes(JAVA_PLAN).unwrap();
+        let mut files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (partition, name) in java.deleted_files() {
+            files.entry(partition).or_default().push(name);
+        }
+        assert_eq!(files[""].len(), 4);
+        let commit = "20261225070936949";
+        let plan = CleanerPlan::new(
+            "file:/tmp/hudi_resize_rollback/",
+            "KEEP_LATEST_COMMITS",
+            &files,
+            Some((commit, "deltacommit")),
+            commit,
+            &[],
+        );
+        assert_eq!(record(&plan.to_avro_bytes().unwrap()), record(JAVA_PLAN));
+        let clean = plan.completed_avro_bytes("20261225070938027", 163).unwrap();
+        assert_eq!(record(&clean), record(JAVA_CLEAN));
+        assert_eq!(
+            CleanMetadata::from_avro_bytes(&clean)
+                .unwrap()
+                .earliest_commit_to_retain(),
+            Some(commit)
+        );
+    }
+
+    #[test]
+    fn test_plan_of_a_partitioned_table_with_savepoints() {
+        let files = BTreeMap::from([
+            ("city=la".to_string(), vec!["b".to_string()]),
+            (
+                "city=sf".to_string(),
+                vec!["a".to_string(), "c".to_string()],
+            ),
+        ]);
+        let policy = "KEEP_LATEST_FILE_VERSIONS";
+        let plan = CleanerPlan::new("s3://b/t", policy, &files, None, "3", &["1", "2"]);
+        let read = CleanerPlan::from_avro_bytes(&plan.to_avro_bytes().unwrap()).unwrap();
+        assert_eq!(read, plan);
+        let paths = plan
+            .file_paths_to_be_deleted_per_partition
+            .as_ref()
+            .unwrap();
+        let path = paths["city=la"][0].file_path.as_deref();
+        assert_eq!(path, Some("s3://b/t/city=la/b"));
+        assert_eq!(plan.earliest_retained(), None);
+        assert_eq!(
+            plan.extra_metadata,
+            Some([("savepointed_timestamps".to_string(), "1,2".to_string())].into())
+        );
+        let clean = plan.completed_avro_bytes("4", 1).unwrap();
+        let retained = CleanMetadata::from_avro_bytes(&clean).unwrap();
+        assert_eq!(retained.earliest_commit_to_retain(), None);
+    }
+
+    #[test]
+    fn test_files_to_delete_refuses_plans_that_are_not_implemented() {
+        let files = BTreeMap::from([("p".to_string(), vec!["f".to_string()])]);
+        let plan = CleanerPlan::new("file:/t", "", &files, None, "", &[]);
+        assert_eq!(
+            plan.files_to_delete().unwrap(),
+            [("p", "f".to_string(), "file:/t/p/f")]
+        );
+        let by_partition = |file: CleanFileInfo| Some(HashMap::from([("p".into(), vec![file])]));
+        let version_1 = Some(HashMap::from([("p".into(), vec!["/t/p/f".into()])]));
+        for (refused, expected) in [
+            (
+                CleanerPlan {
+                    files_to_be_deleted_per_partition: version_1,
+                    ..plan.clone()
+                },
+                "version 2",
+            ),
+            (
+                CleanerPlan {
+                    version: Some(1),
+                    ..plan.clone()
+                },
+                "version 2",
+            ),
+            (
+                CleanerPlan {
+                    version: Some(3),
+                    ..plan.clone()
+                },
+                "version 2",
+            ),
+            (
+                CleanerPlan {
+                    partitions_to_be_deleted: Some(vec!["p".into()]),
+                    ..plan.clone()
+                },
+                "partition directories",
+            ),
+            (
+                CleanerPlan {
+                    file_paths_to_be_deleted_per_partition: by_partition(CleanFileInfo {
+                        file_path: Some("s3://source/f".into()),
+                        is_bootstrap_base_file: Some(true),
+                    }),
+                    ..plan.clone()
+                },
+                "bootstrap",
+            ),
+            (
+                CleanerPlan {
+                    file_paths_to_be_deleted_per_partition: by_partition(CleanFileInfo {
+                        file_path: None,
+                        is_bootstrap_base_file: None,
+                    }),
+                    ..plan.clone()
+                },
+                "path of a file",
+            ),
+        ] {
+            let error = refused.files_to_delete().unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     /// A pre-1.0 plan names files by full path in the field version 2 replaced.
