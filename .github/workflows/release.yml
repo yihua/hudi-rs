@@ -19,29 +19,18 @@ name: Publish artifacts
 
 on:
   push:
-    tags:
-      - 'release-[0-9]+.[0-9]+.[0-9]+**'
+    branches:
+      - 'fp/reldry**'
+
+permissions:
+  contents: read
 
 jobs:
-  validate-release-tag:
-    name: Validate git tag
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: compare git tag with cargo metadata
-        run: |
-          CURR_VER=$( grep version Cargo.toml | head -n 1 | awk '{print $3}' | tr -d '"' )
-          if [[ "${GITHUB_REF_NAME}" != "release-${CURR_VER}" ]]; then
-            echo "Pushed tag ${GITHUB_REF_NAME} does not match with the Cargo package version ${CURR_VER}."
-            exit 1
-          fi
-
   # Build every artifact before anything is uploaded. crates.io refuses a second
   # publish of the same version, so a build that fails after a sibling job has
   # already uploaded strands the release on a version that cannot be reused.
   build-mac:
     name: Build wheels on Mac
-    needs: validate-release-tag
     strategy:
       fail-fast: false
       matrix:
@@ -71,10 +60,33 @@ jobs:
         with:
           name: wheels-mac-${{ matrix.target }}
           path: dist
+      - uses: actions/setup-python@v7
+        if: matrix.target == 'x86_64-apple-darwin'
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Import the built wheel and read a table (dry run)
+        shell: bash
+        run: |
+          ls -l dist
+          python -m pip install dist/*.whl
+          python -c "import hudi; print(hudi.__file__)"
+          cd "$(mktemp -d)" && python - <<'PY'
+          import os, platform, sys, tempfile
+          import pyarrow as pa
+          from hudi import HudiTable
+          path = os.path.join(tempfile.mkdtemp(), "t")
+          table = HudiTable.create(path, record_key="id")
+          table.append(pa.table({"id": ["a", "b"], "v": [1, 2]}))
+          table = HudiTable(path)
+          table.upsert(pa.table({"id": ["b", "c"], "v": [20, 3]}))
+          rows = sorted((r["id"], r["v"]) for b in HudiTable(path).read() for r in b.to_pylist())
+          print("SMOKE", sys.platform, platform.machine(), rows)
+          assert rows == [("a", 1), ("b", 20), ("c", 3)], rows
+          PY
 
   build-windows:
     name: Build wheels on Windows
-    needs: validate-release-tag
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -95,10 +107,28 @@ jobs:
         with:
           name: wheels-windows
           path: dist
+      - name: Import the built wheel and read a table (dry run)
+        shell: bash
+        run: |
+          ls -l dist
+          python -m pip install dist/*.whl
+          python -c "import hudi; print(hudi.__file__)"
+          cd "$(mktemp -d)" && python - <<'PY'
+          import os, platform, sys, tempfile
+          import pyarrow as pa
+          from hudi import HudiTable
+          path = os.path.join(tempfile.mkdtemp(), "t")
+          table = HudiTable.create(path, record_key="id")
+          table.append(pa.table({"id": ["a", "b"], "v": [1, 2]}))
+          table = HudiTable(path)
+          table.upsert(pa.table({"id": ["b", "c"], "v": [20, 3]}))
+          rows = sorted((r["id"], r["v"]) for b in HudiTable(path).read() for r in b.to_pylist())
+          print("SMOKE", sys.platform, platform.machine(), rows)
+          assert rows == [("a", 1), ("b", 20), ("c", 3)], rows
+          PY
 
   build-manylinux:
     name: Build wheels and sdist on manylinux
-    needs: validate-release-tag
     strategy:
       fail-fast: false
       matrix:
@@ -134,46 +164,55 @@ jobs:
         with:
           name: wheels-manylinux-${{ matrix.target }}
           path: dist
+      - name: Import the built wheel and read a table (dry run)
+        shell: bash
+        run: |
+          ls -l dist
+          python -m pip install dist/*.whl
+          python -c "import hudi; print(hudi.__file__)"
+          cd "$(mktemp -d)" && python - <<'PY'
+          import os, platform, sys, tempfile
+          import pyarrow as pa
+          from hudi import HudiTable
+          path = os.path.join(tempfile.mkdtemp(), "t")
+          table = HudiTable.create(path, record_key="id")
+          table.append(pa.table({"id": ["a", "b"], "v": [1, 2]}))
+          table = HudiTable(path)
+          table.upsert(pa.table({"id": ["b", "c"], "v": [20, 3]}))
+          rows = sorted((r["id"], r["v"]) for b in HudiTable(path).read() for r in b.to_pylist())
+          print("SMOKE", sys.platform, platform.machine(), rows)
+          assert rows == [("a", 1), ("b", 20), ("c", 3)], rows
+          PY
 
-  publish-pypi:
-    name: Publish to PyPI
-    needs: [ build-mac, build-windows, build-manylinux ]
+  sdist-install:
+    name: Build and import from the sdist (dry run)
+    needs: build-manylinux
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
       - uses: actions/download-artifact@v8
         with:
-          pattern: wheels-*
-          merge-multiple: true
+          name: wheels-manylinux-x86_64-unknown-linux-gnu
           path: dist
-      - name: Upload to pypi
-        uses: PyO3/maturin-action@v1
-        env:
-          MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
-          MATURIN_REPOSITORY: pypi
-        with:
-          command: upload
-          # --non-interactive so a missing token fails here rather than blocking
-          # on a credential prompt until the job times out.
-          args: --skip-existing --non-interactive dist/*
-
-  publish-crates:
-    name: Publish to crates.io
-    needs: [ build-mac, build-windows, build-manylinux ]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install protobuf compiler
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler clang libclang-dev
+      - name: Install from the sdist
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
-
-      # One invocation rather than a crate at a time: cargo packages and
-      # verifies all three before uploading any, and works out the order itself,
-      # so a failure part-way cannot leave one crate published at a version the
-      # workflow can never re-run.
-      - name: cargo publish
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          cargo publish -p hudi-core -p hudi-datafusion -p hudi --all-features
+          ls -l dist/*.tar.gz
+          python -m pip install --no-binary hudi dist/*.tar.gz
+          python -c "import hudi; print(hudi.__file__)"
+          cd "$(mktemp -d)" && python - <<'PY'
+          import os, platform, sys, tempfile
+          import pyarrow as pa
+          from hudi import HudiTable
+          path = os.path.join(tempfile.mkdtemp(), "t")
+          table = HudiTable.create(path, record_key="id")
+          table.append(pa.table({"id": ["a", "b"], "v": [1, 2]}))
+          table = HudiTable(path)
+          table.upsert(pa.table({"id": ["b", "c"], "v": [20, 3]}))
+          rows = sorted((r["id"], r["v"]) for b in HudiTable(path).read() for r in b.to_pylist())
+          print("SMOKE", sys.platform, platform.machine(), rows)
+          assert rows == [("a", 1), ("b", 20), ("c", 3)], rows
+          PY
