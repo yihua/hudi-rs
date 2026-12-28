@@ -1,0 +1,16 @@
+name: Probe
+on: [push]
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: |
+          for v in main head; do
+            git worktree add -q --detach $RUNNER_TEMP/$v $([ $v = main ] && echo fb5926919a9c656686f63d39a877d71aabc2042e || echo 12e683a6e62c8eadc0d5d8706fdaac40f5039d57)
+            cp crates/datafusion/tests/zz_df.rs $RUNNER_TEMP/$v/crates/datafusion/tests/
+            (cd $RUNNER_TEMP/$v && WHO=$v CARGO_TARGET_DIR=$RUNNER_TEMP/target-$v cargo test -p hudi-datafusion --no-default-features --test zz_df -- --nocapture)
+          done
