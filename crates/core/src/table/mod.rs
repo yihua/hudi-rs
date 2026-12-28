@@ -3658,8 +3658,9 @@ impl Table {
     /// instant time, or the instant was committed with other statuses.
     /// Readers may already return the rows of those files, so read the table
     /// before writing them again. Given no statuses, only the handle that
-    /// started the instant can tell another write's commit from its own. Fails
-    /// if a status's file does not exist.
+    /// started the instant can tell another write's commit from its own, and
+    /// only when that commit is of another action. Fails if a status's file does
+    /// not exist.
     ///
     /// The instant is opened on this handle before the timeline is read, so
     /// from then on no write verb in this process rolls it back. Under the

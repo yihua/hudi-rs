@@ -99,17 +99,32 @@ refuse, and it does not let two processes write at once.
 
 ### After a write conflict
 
-A refused `append`, `upsert`, `delete` or `overwrite` needs no cleanup. Wait until the other write has
-finished, open the table again, and read it before you write the rows again.
+A refused `append`, `upsert`, `delete` or `overwrite` usually needs no cleanup. Wait until the other
+write has finished, open the table again, and read it before you write the rows again.
 
-A refused `commit` or `recommit` can need one. Two processes that start a write in the same
+The exception needs a second writer that does not check for others, such as Spark or an older hudi-rs,
+and that took the same instant time, in the same millisecond. On a table with a metadata table, one of
+these can then happen:
+
+- Reads return rows of the refused write, so writing them again stores them twice.
+- Reads miss rows of the other write.
+- After a refused `append`, reads fail with a missing base file. The two files of the `append` on the
+  timeline stay as well.
+
+To check for this, read the table with `hoodie.metadata.enable=false` as well. If the two reads differ,
+or the first one fails, stop all writers and
+[rebuild the metadata table](#rebuild-the-metadata-table). After that, reads can return the rows of
+the refused write, so look for them before you write the rows again.
+
+A refused `commit` or `recommit` can need cleanup. Two processes that start a write in the same
 millisecond can take the same instant time. If the other write completes, reads can return the rows
 of the refused one too, so writing them again can store them twice. The refused write's two files on
 the timeline can also make Spark roll back the other, completed write and delete its rows.
 
 Once the other write has finished, call `rollback(instant)` on the `HudiTable` that started the
-instant. If the other write completed, the call raises an error, but it removes the two files. Look
-in `.hoodie/timeline` to check that they are gone. If they are not, follow the rule below.
+instant. If the other write completed with another action from the table below, the call raises an
+error, but it removes the two files. Look in `.hoodie/timeline` to check that they are gone. If they
+are not, follow the rule below.
 
 After a restart, no `HudiTable` knows which files are the refused write's. Before Spark writes to the
 table, stop all writers and look in `.hoodie/timeline` for the files that start with the instant
@@ -127,9 +142,21 @@ time. Delete the two files of the refused write only if both of these hold:
 | Insert overwrite or partition delete | `replacecommit` | `<instant>.replacecommit.requested`, `<instant>.replacecommit.inflight` |
 
 If Spark has already written, compare a read with `hoodie.metadata.enable=false`. When only that read
-returns the missing rows, rebuild the metadata table with Spark's `delete_metadata_table` and
-`create_metadata_table` procedures, then check for rows stored twice. Rows whose files Spark has
-deleted cannot be brought back.
+returns the missing rows, [rebuild the metadata table](#rebuild-the-metadata-table), then check for
+rows stored twice. Rows whose files Spark has deleted cannot be brought back.
+
+### Rebuild the metadata table
+
+1. Stop all writers.
+2. Look in `.hoodie/timeline` for the two files of the refused write, and delete them if the rule
+   [above](#after-a-write-conflict) allows it. If you rebuild while they are there, reads can miss the
+   rows of the other, completed write.
+3. Call Spark's `delete_metadata_table` procedure.
+4. If the table is not partitioned, look for a `.hoodie_partition_metadata` file in its root folder.
+   Any Spark write creates it. If it is missing, do one Spark insert with
+   `hoodie.metadata.enable=false`. Without the file, reads return no rows after the next step.
+5. Call Spark's `create_metadata_table` procedure.
+6. Read the table with and without `hoodie.metadata.enable=false`. Both must return the same rows.
 
 ## Compaction beside writes
 

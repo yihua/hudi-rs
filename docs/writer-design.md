@@ -241,19 +241,38 @@ compaction or an older hudi-rs, is seen only if its first file is stored before
 the listing. After that only the completion check finds it. By then both may
 have written metadata table files at that instant time. A Java writer replaces
 the metadata table commit it finds there with its own. So a refused write
-deletes its data files and its metadata table files only when its own commit is
-still the only completed one there. Otherwise it leaves both, and readers may
-return its rows. A staged commit refused before it completes its metadata table
-commit leaves them too; the rollback of its instant removes them.
+deletes its data files and the metadata table files of its instant time only
+when its own commit is still the only completed one there. Otherwise it leaves
+both. A staged commit refused before it completes its metadata table commit
+leaves them too; the rollback of its instant removes them, once no other action
+has the instant time.
+
+On a table with a metadata table this has limits. Each needs a second writer that
+takes the same instant time, in the same millisecond, and does not list again:
+
+- The files a refused write leaves can be read once the other write completes:
+  those of an `append` without the metadata table, and those of an `upsert`,
+  `delete` or `overwrite` through it too.
+- The metadata table files a refused write deletes include those of a metadata
+  table commit the other write has not completed yet. The other write's rows are
+  then missing from reads through the metadata table.
+- An `append` that finds the fencing files of its metadata table commit already
+  there deletes its data files, but not the metadata table log that lists them,
+  nor its two timeline files. Once the other write completes, reads through the
+  metadata table fail.
+- hudi-rs names its metadata table log files by file group and instant time only.
+  When the other writer is a compaction or an older hudi-rs, one write can
+  replace the other's log file, and the rows of the write that completes can be
+  missing from reads through the metadata table.
 
 A staged commit that finds a second action at its instant time is refused, and so
 is the rollback of its instant, since either would delete the other write's
 files. Both look for it in the timeline listing they already make. A commit lists
 the timeline once more before it deletes a marked file its statuses do not name,
 or metadata table files of its instant, so it also sees a write that stored its
-first file since. On a table without a metadata table, readers count the rows of
-a refused staged commit's data files once the other write completes, since its
-instant time is then that of a completed commit. `recommit` of an instant that
+first file since. Readers can count the rows of a refused staged commit's data
+files once the other write completes, since its instant time is then that of a
+completed commit; without a metadata table they always do. `recommit` of an instant that
 completed reads the commit file and fails with `WriteConflict` when it does not
 hold the caller's files. That is one request, or two when both writes completed,
 made only in this case: a commit, and a `recommit` of an instant that is still

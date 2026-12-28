@@ -340,6 +340,13 @@ fn metadata_writes(dir: &Path, instant: &str) -> Vec<String> {
     names
 }
 
+/// A metadata table log of `instant`, named as Spark names it.
+fn metadata_log_at(dir: &Path, instant: &str) -> std::path::PathBuf {
+    dir.join(format!(
+        ".hoodie/metadata/files/.files-0000-0_{instant}.log.1_5-6-7"
+    ))
+}
+
 fn completed_metadata_commits(dir: &Path, instant: &str) -> usize {
     metadata_instant_files(dir, instant)
         .iter()
@@ -2281,7 +2288,8 @@ async fn test_staged_commit_beside_a_completed_compaction_keeps_its_metadata_com
         let metadata_commit = dir.path().join(format!(
             ".hoodie/metadata/.hoodie/timeline/{instant}_{instant}.deltacommit"
         ));
-        let (at, stored) = (instant.clone(), metadata_commit.clone());
+        let log = metadata_log_at(dir.path(), &instant);
+        let (at, stored, stored_log) = (instant.clone(), metadata_commit.clone(), log.clone());
         let completes = async move {
             for name in [
                 format!("{at}.compaction.requested"),
@@ -2291,6 +2299,7 @@ async fn test_staged_commit_beside_a_completed_compaction_keeps_its_metadata_com
                 std::fs::write(timeline.join(name), "").unwrap();
             }
             std::fs::write(stored, "").unwrap();
+            std::fs::write(stored_log, "").unwrap();
         }
         .boxed();
         // The first timeline listing after that of the markers, under the lock.
@@ -2307,12 +2316,25 @@ async fn test_staged_commit_beside_a_completed_compaction_keeps_its_metadata_com
             completes,
         );
         set_store(&mut table, store.clone());
-        table
+        let error = table
             .recommit(&instant, vec![status], &schema(), &CommitOptions::default())
             .await
             .unwrap_err();
         assert!(!store.is_armed(), "{ctx}");
+        assert!(
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                if started_here {
+                    &["another write has the same instant time"]
+                } else {
+                    &[]
+                }
+            ),
+            "{ctx}: {error}"
+        );
         assert!(metadata_commit.exists(), "{ctx}");
+        assert!(log.exists(), "{ctx}");
         // Only the handle that started the instant knows its own fencing files.
         let left = instant_files(&dir.path().join(".hoodie/timeline"), &instant);
         assert_eq!(
@@ -2417,6 +2439,8 @@ async fn test_refused_write_keeps_the_metadata_commit_of_a_pending_action() {
         };
         let completed_own = own.clone();
         let (at, at_metadata) = (timeline.clone(), metadata_timeline.clone());
+        let root = dir.path().to_path_buf();
+        let data_files = data_file_names(dir.path()).len();
         // The first timeline listing after the write's own metadata commit.
         let store = BeforeRequestStore::before_list(
             table.file_system_view.storage.object_store.clone(),
@@ -2433,6 +2457,7 @@ async fn test_refused_write_keeps_the_metadata_commit_of_a_pending_action() {
                 if replaces {
                     std::fs::remove_file(at_metadata.join(&own)).unwrap();
                 }
+                std::fs::write(metadata_log_at(&root, instant), "").unwrap();
                 let theirs = at_metadata.join(format!("{instant}_99990101000000000.deltacommit"));
                 std::fs::write(theirs, "").unwrap();
             }
@@ -2465,6 +2490,10 @@ async fn test_refused_write_keeps_the_metadata_commit_of_a_pending_action() {
             .find(|name| name.ends_with("_99990101000000000.deltacommit"))
             .unwrap_or_else(|| panic!("{ctx}: the other write's metadata commit is gone"));
         let instant = theirs.split('_').next().unwrap();
+        // The write's own files stay beside them.
+        assert!(metadata_log_at(dir.path(), instant).exists(), "{ctx}");
+        let left = data_files + usize::from(!is_staged);
+        assert_eq!(data_file_names(dir.path()).len(), left, "{ctx}");
         // A staged commit keeps its fencing files for the rollback of its instant.
         let left = instant_files(&timeline, instant).len();
         assert_eq!(left, if is_staged { 4 } else { 2 }, "{ctx}");
@@ -2492,13 +2521,15 @@ async fn test_staged_commit_keeps_the_metadata_commit_of_a_pending_action() {
     let theirs = dir.path().join(format!(
         ".hoodie/metadata/.hoodie/timeline/{instant}_{instant}.deltacommit"
     ));
-    let (at, stored) = (instant.clone(), theirs.clone());
+    let log = metadata_log_at(dir.path(), &instant);
+    let (at, stored, stored_log) = (instant.clone(), theirs.clone(), log.clone());
     let arrives = async move {
         std::fs::remove_file(timeline.join(format!("{at}.inflight"))).unwrap();
         for state in ["requested", "inflight"] {
             std::fs::write(timeline.join(format!("{at}.clean.{state}")), "").unwrap();
         }
         std::fs::write(stored, "").unwrap();
+        std::fs::write(stored_log, "").unwrap();
     }
     .boxed();
     // The first timeline listing after that of the markers, under the lock.
@@ -2515,12 +2546,17 @@ async fn test_staged_commit_keeps_the_metadata_commit_of_a_pending_action() {
         arrives,
     );
     set_store(&mut table, store.clone());
-    table
+    let error = table
         .commit(&instant, vec![status], &schema(), &CommitOptions::default())
         .await
         .unwrap_err();
     assert!(!store.is_armed());
+    assert!(
+        is_conflict(&error, WriteConflictReason::InstantLost, &[]),
+        "{error}"
+    );
     assert!(theirs.exists());
+    assert!(log.exists());
 }
 
 /// The other commit completes while `commit` compares the markers with its
