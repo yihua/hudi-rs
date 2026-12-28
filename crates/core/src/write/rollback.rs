@@ -240,9 +240,14 @@ async fn rollback_pending_instants(
         // files; deleting them under a published commit would corrupt it.
         if completed.contains(&target.commit_time) {
             return Err(CoreError::Unsupported(format!(
-                "pending rollback {} targets completed instant {}; complete the rollback \
-                 with the engine that scheduled it",
-                rollback.timestamp, target.commit_time
+                "pending rollback {rollback} targets completed instant {target}. Do not write with \
+                 Spark or another engine to clear this: it finishes the rollback and deletes the \
+                 rows of {target}. To keep them, stop all writers and check that the rows of \
+                 {target} can be read, then delete {rollback}.rollback.requested and \
+                 {rollback}.rollback.inflight in {timeline}. If a read fails or rows are missing, \
+                 see \"A pending rollback of a completed write\" in the concurrency guide",
+                rollback = rollback.timestamp,
+                target = target.commit_time,
             )));
         }
         resumable.entry(target.commit_time).or_insert(rollback);
