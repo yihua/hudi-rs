@@ -321,6 +321,26 @@ fn metadata_writes(dir: &Path, instant: &str) -> Vec<String> {
     names
 }
 
+/// Paths of the data files under the partitions of the table in `dir`.
+fn data_file_names(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for partition in std::fs::read_dir(dir).unwrap() {
+        let partition = partition.unwrap();
+        let name = partition.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("city=") {
+            continue;
+        }
+        for file in std::fs::read_dir(partition.path()).unwrap() {
+            let file = file.unwrap().file_name().to_string_lossy().into_owned();
+            if file != ".hoodie_partition_metadata" {
+                names.push(format!("{name}/{file}"));
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 fn completed_metadata_commits(dir: &Path, instant: &str) -> usize {
     metadata_instant_files(dir, instant)
         .iter()
@@ -1817,6 +1837,87 @@ async fn test_recommit_refuses_another_writes_completed_instant() {
             usize::from(!own_completed),
             "{ctx}"
         );
+    }
+}
+
+/// Another writer's action at a staged instant's time: a rollback of the staged
+/// instant is refused and leaves every file, the heartbeat and markers the two
+/// share included. Once the other write has completed, the handle that started
+/// the instant removes its own two timeline files, which would make a Java writer
+/// revert that write, and nothing else.
+#[tokio::test]
+async fn test_rollback_keeps_the_files_of_another_action_at_its_instant_time() {
+    for (metadata, service, completes_as) in [
+        (false, "clustering", "replacecommit"),
+        (true, "clustering", "replacecommit"),
+        (false, "logcompaction", "deltacommit"),
+        (true, "logcompaction", "deltacommit"),
+        (false, "replacecommit", "replacecommit"),
+        (true, "replacecommit", "replacecommit"),
+        (false, "indexing", "indexing"),
+    ] {
+        let ctx = format!("metadata table enabled: {metadata}, beside a {service}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        commit_base(&mut table).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await;
+        let marker = dir
+            .path()
+            .join(format!(".hoodie/.temp/{instant}/city=la/c.marker.CREATE"));
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "").unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        let mut others = ["inflight", "requested"].map(|s| format!("{instant}.{service}.{s}"));
+        others.sort();
+        for name in &others {
+            std::fs::write(timeline.join(name), "").unwrap();
+        }
+        let pending = instant_files(&timeline, &instant);
+        assert_eq!(pending.len(), 4, "{ctx}");
+        let data_files = data_file_names(dir.path());
+        let heartbeat = dir
+            .path()
+            .join(crate::write::heartbeat::heartbeat_path(&instant));
+        let refused = |error: CoreError, message: &str| {
+            assert!(
+                is_conflict(
+                    &error,
+                    WriteConflictReason::InstantLost,
+                    &[
+                        "cannot roll back",
+                        "another write has the same instant time",
+                        message
+                    ]
+                ),
+                "{ctx}: {error}"
+            );
+        };
+
+        let mut restarted = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        for handle in [&mut restarted, &mut table] {
+            refused(handle.rollback(&instant).await.unwrap_err(), "deleted too");
+            assert_eq!(instant_files(&timeline, &instant), pending, "{ctx}");
+            assert!(heartbeat.exists(), "{ctx}");
+        }
+
+        let completed = format!("{instant}_{instant}.{completes_as}");
+        std::fs::write(timeline.join(&completed), "").unwrap();
+        let error = table.rollback(&instant).await.unwrap_err();
+        let left = instant_files(&timeline, &instant);
+        if completes_as == "indexing" {
+            refused(error, "deleted too");
+            assert_eq!(left.len(), 5, "{ctx}");
+        } else {
+            refused(error, "and completed");
+            let [inflight, requested] = others;
+            assert_eq!(left, [inflight, requested, completed], "{ctx}");
+        }
+        assert_eq!(data_file_names(dir.path()), data_files, "{ctx}");
+        assert!(marker.exists(), "{ctx}");
     }
 }
 

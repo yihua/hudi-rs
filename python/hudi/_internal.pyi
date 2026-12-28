@@ -1339,6 +1339,10 @@ class HudiTable:
             rollback is not an error.
 
         Raises:
+            HudiWriteConflictError: If another writer has a different action at the
+                same instant time, whose files are left. Once that write has completed,
+                call this again on the table that started ``instant``: it still raises,
+                but removes the two timeline files of ``instant``.
             HudiCoreError: If ``instant`` has completed.
         """
         ...

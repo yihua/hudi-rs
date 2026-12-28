@@ -387,7 +387,16 @@ following Java's write client:
    writer that stopped before its heartbeat expired; the table lock is
    in-process, so the writer that started the instant must have stopped. An
    instant that a write verb on the same handle, or a clone of it, is still
-   writing is refused with `WriteConflict`.
+   writing is refused with `WriteConflict`, and so is one whose instant time
+   another action has too: the markers, the metadata table files and the
+   heartbeat are named by the instant time alone, so they may be the other
+   write's. Once that write has completed, a rollback on the handle that
+   started the instant removes the instant's own two timeline files and still
+   fails. A Java writer, which rolls back by instant time alone, could
+   otherwise revert the completed write for them. Another handle, as after a
+   restart, cannot tell whose the files are and leaves them. If neither write
+   completes, the next write that rolls failed writes back removes the files of
+   both.
 
 A caller that acknowledges files before the commit keeps their statuses
 durable and calls `recommit` for each instant it checkpointed after a

@@ -767,6 +767,12 @@ impl WriteFence {
     }
 }
 
+/// Whether the timeline file `name` belongs to an instant at `instant`.
+fn is_at_instant(name: &str, instant: &str) -> bool {
+    name.strip_prefix(instant)
+        .is_some_and(|rest| rest.starts_with(['.', '_']))
+}
+
 /// The refusal of a write that lost a fencing file of `instant` to another
 /// writer that minted the same instant time, as two processes can, or `None`
 /// when `error` is not that.

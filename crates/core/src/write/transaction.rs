@@ -265,6 +265,9 @@ pub(crate) async fn start_commit(
         table.heartbeats.stop(&instant).await;
         return Err(error);
     }
+    table
+        .heartbeats
+        .record_staged(&instant, operation.commit_action_type(table.is_mor()));
     Ok(instant)
 }
 
@@ -407,6 +410,84 @@ fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitS
             ))
         })
         .unwrap_or(CommitState::Other)
+}
+
+/// Refuse to roll back `instant` when `files` show another action at its
+/// instant time: the markers, metadata table files and heartbeat, all named by
+/// the instant time, may be the other write's. While that is pending, its
+/// heartbeat is left. Once it has completed, the fencing files of an instant
+/// this handle started are deleted: they can no longer complete, and a Java
+/// writer, which rolls back by instant time alone, would revert that commit for
+/// them.
+async fn ensure_only_action(table: &Table, files: &[FileMetadata], instant: &str) -> Result<()> {
+    if !has_two_actions(files, instant) {
+        return Ok(());
+    }
+    let completed: Vec<&str> = files
+        .iter()
+        .filter_map(|file| completed_action(&file.name, instant))
+        .collect();
+    let refused = |outcome: &str| {
+        CoreError::instant_lost(format!(
+            "cannot roll back {instant}: another write has the same instant time {outcome}"
+        ))
+    };
+    if completed.is_empty() {
+        table.heartbeats.release(instant);
+        return Err(refused(
+            "and its files would be deleted too; once it has finished, read the table before \
+             writing again",
+        ));
+    }
+    table.heartbeats.stop(instant).await;
+    if let Some(action) = table.heartbeats.staged_action(instant)
+        && !completed.contains(&action.as_ref())
+    {
+        let storage = table.file_system_view.storage.as_ref();
+        if let Err(error) =
+            super::delete_fencing_files(storage, &timeline_dir(table), instant, action).await
+        {
+            log::warn!("removing the fencing files of refused instant {instant} failed: {error}");
+        }
+    }
+    Err(refused(
+        "and completed; read the table before writing again",
+    ))
+}
+
+/// Whether `files` show two actions at `instant`. A compaction completes as a
+/// `commit`, and a savepoint has the instant time of the commit it keeps:
+/// neither is a second action. Compares names, since [`Instant`] does not parse
+/// every action of a Java writer, such as `clustering`.
+fn has_two_actions(files: &[FileMetadata], instant: &str) -> bool {
+    let compaction = format!("{instant}.compaction.");
+    let compacts = files.iter().any(|file| file.name.starts_with(&compaction));
+    let mut actions = files
+        .iter()
+        .filter(|file| super::is_at_instant(&file.name, instant))
+        .map(|file| {
+            if compacts && completed_action(&file.name, instant) == Some("commit") {
+                return "compaction".to_string();
+            }
+            let action = super::rollback::action_from_fencing_name(&file.name, instant);
+            match action.rsplit('.').next() {
+                None | Some("") => Action::Commit.as_ref().to_string(),
+                Some(action) => action.to_string(),
+            }
+        })
+        .filter(|action| action != "savepoint");
+    let first = actions.next();
+    actions.any(|action| Some(&action) != first.as_ref())
+}
+
+/// The action of the timeline file `name` when it is a data commit completed at
+/// `instant`.
+fn completed_action<'a>(name: &'a str, instant: &str) -> Option<&'a str> {
+    let (_, action) = name
+        .strip_prefix(instant)?
+        .strip_prefix('_')?
+        .split_once('.')?;
+    matches!(action, "commit" | "deltacommit" | "replacecommit").then_some(action)
 }
 
 /// [`ensure_inflight`], stopping the heartbeat of an instant that is no
@@ -771,6 +852,7 @@ pub(crate) async fn commit(
                 markers::delete_marker_dir(storage.as_ref(), instant),
                 table.heartbeats.stop(instant)
             );
+            table.heartbeats.forget_staged(instant);
             return Ok(write_result(instant, completion, &stats));
         }
         let (started_action, inflight) = ensure_open(table, &state, instant).await?;
@@ -903,6 +985,7 @@ pub(crate) async fn commit(
     };
     let completed =
         complete_updated_write(table, instant, action, bytes, updated, &[], Some(staged)).await?;
+    table.heartbeats.forget_staged(instant);
     Ok(WriteResult {
         completion_time: completed.completion_time,
         ..result
@@ -1221,24 +1304,29 @@ async fn list_partition_to_replace_file_ids(
 /// process cannot interleave; the lock is in-process, so the writer that
 /// started the instant must have stopped. The heartbeat is not read, as in
 /// Java, except that an instant a write verb of this handle, or of a clone,
-/// is still writing is refused. The heartbeat this handle keeps open for
-/// `instant` is stopped first, and the rollback deletes the heartbeat file.
+/// is still writing is refused, as is one at whose instant time another action
+/// is. The heartbeat this handle keeps open for `instant` is stopped once that
+/// is checked, since its file may be the other action's too, and the rollback
+/// deletes the heartbeat file.
 pub(crate) async fn rollback(table: &Table, instant: &str) -> Result<bool> {
     if table.heartbeats.runs_scoped(instant) {
         return Err(CoreError::instant_lost(format!(
             "cannot roll back {instant}: a write on this table handle is still writing it"
         )));
     }
-    table.heartbeats.stop(instant).await;
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
     let files = timeline_files(table).await?;
+    ensure_only_action(table, &files, instant).await?;
+    table.heartbeats.stop(instant).await;
     if matches!(commit_state(table, &files, instant), CommitState::Completed) {
         return Err(CoreError::Write(format!(
             "cannot roll back {instant}: it is already completed"
         )));
     }
-    super::rollback::rollback_pending_write(table, &files, instant).await
+    let rolled_back = super::rollback::rollback_pending_write(table, &files, instant).await?;
+    table.heartbeats.forget_staged(instant);
+    Ok(rolled_back)
 }
 
 /// Java `HoodieBackedTableMetadataWriter` on a retried commit: whatever an
