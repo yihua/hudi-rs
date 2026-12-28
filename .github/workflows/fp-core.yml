@@ -1,0 +1,16 @@
+name: Core tests (throwaway)
+on:
+  push:
+    branches: ['fp/**']
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: cargo generate-lockfile
+      - run: cargo clippy -p hudi-core --all-targets --no-default-features -- -D warnings
+      - run: cargo test -p hudi-core --no-default-features --lib --tests --no-fail-fast
