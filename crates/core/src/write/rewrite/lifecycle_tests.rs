@@ -578,6 +578,58 @@ async fn test_first_commit_stores_the_root_partition_metadata() {
     }
 }
 
+/// Tables of releases that never stored the file, reproduced by removing it.
+#[tokio::test]
+async fn test_later_commit_stores_missing_root_partition_metadata() {
+    let verbs = ["append", "upsert", "delete", "overwrite", "compact"];
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for metadata in [true, false] {
+            for verb in verbs {
+                if verb == "compact" && table_type == TableTypeValue::CopyOnWrite {
+                    continue;
+                }
+                let ctx = format!("{table_type:?} metadata: {metadata} {verb}");
+                let dir = tempfile::tempdir().unwrap();
+                let uri = dir.path().to_str().unwrap();
+                let mut table =
+                    create_with_partition_fields(dir.path(), table_type.clone(), &[], metadata)
+                        .await;
+                let first = batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)]);
+                table.append([first]).await.unwrap();
+                table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+                std::fs::remove_file(dir.path().join(".hoodie_partition_metadata")).unwrap();
+                for other_format in ["metadata", "_delta_log"] {
+                    std::fs::create_dir(dir.path().join(other_format)).unwrap();
+                    std::fs::write(dir.path().join(other_format).join("0.json"), "{}").unwrap();
+                }
+
+                let mut table = Table::new(uri).await.unwrap();
+                let next = batch(&[("c", "sf", 3, 30)]);
+                let (requested_time, expected_rows) = match verb {
+                    "append" => (table.append([next]).await.unwrap().requested_time, 3),
+                    "upsert" => (table.upsert([next]).await.unwrap().requested_time, 3),
+                    "delete" => {
+                        let key = crate::index::HoodieKey {
+                            record_key: "a".to_string(),
+                            partition_path: String::new(),
+                        };
+                        (table.delete_keys([key]).await.unwrap().requested_time, 1)
+                    }
+                    "overwrite" => (table.overwrite([next]).await.unwrap().requested_time, 1),
+                    _ => (table.compact().await.unwrap().requested_time, 2),
+                };
+                assert_eq!(
+                    root_partition_metadata(dir.path()),
+                    root_partition_metadata_of(&requested_time.unwrap()),
+                    "{ctx}"
+                );
+                let reopened = Table::new(uri).await.unwrap();
+                assert_eq!(rows(&reopened).await, expected_rows, "{ctx}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_partitioned_table_gets_no_root_partition_metadata() {
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {

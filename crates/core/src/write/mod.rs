@@ -81,6 +81,7 @@ use crate::Result;
 use crate::error::CoreError;
 use crate::file_group::log_file::writer::LogFileWriter;
 use crate::file_group::log_file::{BlockMetadataKey, BlockType};
+use crate::metadata::LAKE_FORMAT_METADATA_DIRS;
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::records::MetadataPartitionType;
 use crate::schema::delete::delete_record_list_avro_schema_json;
@@ -123,24 +124,29 @@ async fn put_partition_metadata(
     Ok(())
 }
 
-pub(crate) async fn put_root_partition_metadata_on_first_commit(
+pub(crate) async fn ensure_root_partition_metadata(
     table: &crate::table::Table,
     instant: &str,
     writes_partitions: bool,
 ) -> Result<()> {
-    if writes_partitions
-        || !table.timeline.completed_commits.is_empty()
-        || is_table_partitioned(&table.hudi_configs)?
+    if writes_partitions || is_table_partitioned(&table.hudi_configs)? {
+        return Ok(());
+    }
+    let storage = table.file_system_view.storage.as_ref();
+    if !table.timeline.completed_commits.is_empty()
+        && (storage.exists(PARTITION_METAFIELD_PREFIX).await?
+            || has_partition_directory(storage).await?)
     {
         return Ok(());
     }
-    put_partition_metadata(
-        table.file_system_view.storage.as_ref(),
-        PARTITION_METAFIELD_PREFIX,
-        0,
-        instant,
-    )
-    .await
+    put_partition_metadata(storage, PARTITION_METAFIELD_PREFIX, 0, instant).await
+}
+
+async fn has_partition_directory(storage: &Storage) -> Result<bool> {
+    let directories = storage.list_dirs(None).await?;
+    Ok(directories
+        .iter()
+        .any(|directory| !LAKE_FORMAT_METADATA_DIRS.contains(&directory.as_str())))
 }
 
 /// Ensure `.hoodie_partition_metadata` exists for each partition in
@@ -1350,7 +1356,8 @@ pub(crate) struct UpdatedMetadataTable {
 /// The first half of [`complete_write`]: the metadata table partition
 /// updates. A write may run them beside its data file puts once it knows what
 /// it writes, since the metadata delta commit, completed only after both,
-/// keeps them from every reader until then.
+/// keeps them from every reader until then. Beside them it stores the
+/// partition metadata of the table root, if that is missing.
 pub(crate) async fn update_metadata_table(
     table: &crate::table::Table,
     instant: &str,
@@ -1364,6 +1371,11 @@ pub(crate) async fn update_metadata_table(
     let codec = metadata::metadata_hfile_codec_for(table)?;
     let mut mdt_stats = HashMap::new();
     let mut index_definitions = None;
+    let writes_partitions = updates
+        .files
+        .iter()
+        .any(|(partition, ..)| !partition.is_empty());
+    let root_partition_metadata = ensure_root_partition_metadata(table, instant, writes_partitions);
     // A write that added files to the table has a files partition update, so
     // its metadata delta commit is fenced while the partitions are updated,
     // unless it was fenced with the data instant.
@@ -1444,10 +1456,16 @@ pub(crate) async fn update_metadata_table(
         // Every update is awaited before a failure is reported: a put that
         // is dropped while in flight can still land, after the rollback of
         // this write has listed what to remove.
-        let (files, record_index, column_stats, fenced) =
-            futures::join!(files, record_index, column_stats, fence_metadata_commit);
+        let (files, record_index, column_stats, fenced, root_partition_metadata) = futures::join!(
+            files,
+            record_index,
+            column_stats,
+            fence_metadata_commit,
+            root_partition_metadata
+        );
         let updated = (|| {
             fenced?;
+            root_partition_metadata?;
             Ok::<_, CoreError>((files?, record_index?, column_stats?))
         })();
         let (files, record_index, (column_stats, column_stats_definitions)) = updated?;
@@ -1459,6 +1477,8 @@ pub(crate) async fn update_metadata_table(
             mdt_stats.insert("record_index".to_string(), record_index);
         }
         mdt_stats.extend(column_stats);
+    } else {
+        root_partition_metadata.await?;
     }
     Ok(UpdatedMetadataTable {
         stats: mdt_stats,
@@ -1491,23 +1511,9 @@ pub(crate) async fn complete_updated_write(
         fences_metadata_commit,
         fenced_with_instant,
     } = updated;
-    let writes_partitions = written_paths.iter().any(|path| path.contains('/'))
-        || staged.is_some_and(|staged| {
-            staged.stats.iter().any(|stat| {
-                stat.partition_path
-                    .as_deref()
-                    .is_some_and(|p| !p.is_empty())
-            })
-        });
-    let stored = async {
-        put_root_partition_metadata_on_first_commit(table, instant, writes_partitions).await?;
-        if let Some(index_definitions) = index_definitions {
-            index_definitions.put(storage.as_ref()).await?;
-        }
-        Ok::<_, CoreError>(())
-    }
-    .await;
-    if let Err(error) = stored {
+    if let Some(index_definitions) = index_definitions
+        && let Err(error) = index_definitions.put(storage.as_ref()).await
+    {
         for path in written_paths {
             let _ = storage.delete_file(path).await;
         }

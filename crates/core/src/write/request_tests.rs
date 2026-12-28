@@ -362,6 +362,7 @@ async fn test_merge_on_read_upsert_requests() {
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
+            ("HEAD data file", 1),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 1),
@@ -397,6 +398,7 @@ async fn test_merge_on_read_delete_requests() {
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
+            ("HEAD data file", 1),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 1),
@@ -430,6 +432,7 @@ async fn test_copy_on_write_upsert_requests() {
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
+            ("HEAD data file", 1),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 1),
@@ -464,6 +467,7 @@ async fn test_copy_on_write_delete_requests() {
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
+            ("HEAD data file", 1),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 1),
@@ -497,7 +501,7 @@ fn root_partition_metadata_requests(requests: &[Request]) -> Vec<&'static str> {
 }
 
 #[tokio::test]
-async fn test_only_the_first_commit_puts_the_root_partition_metadata() {
+async fn test_later_commits_only_check_the_root_partition_metadata() {
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
         let ctx = format!("{table_type:?}");
         let recording = record_all_storage_requests(DELAY);
@@ -519,7 +523,7 @@ async fn test_only_the_first_commit_puts_the_root_partition_metadata() {
         delete(&mut table).await;
         let mut reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         reopened.append([batch(&ids(200..210), 3)]).await.unwrap();
-        assert_eq!(so_far(), ["PUT"], "{ctx}");
+        assert_eq!(so_far(), ["PUT", "HEAD", "HEAD", "HEAD", "HEAD"], "{ctx}");
     }
 }
 
