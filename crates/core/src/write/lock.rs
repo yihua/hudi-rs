@@ -164,9 +164,10 @@ impl LockProvider for InProcessLockProvider {
     }
 }
 
-/// A count of the write instants this process has completed on the table, or
-/// started with `Table::start_commit`, moved under the table lock; see "Writes
-/// of one process" in `docs/writer-design.md` §3.2.
+/// A count of the write instants this process has completed on the table, moved
+/// under the table lock before and after each commit file is put. A write that
+/// finds it moved on since it listed the timeline drops what it read of the
+/// metadata table.
 pub(crate) fn completed_write_count(table: &Table) -> Arc<AtomicU64> {
     static COUNTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
     let base_path = table_base_path(table);

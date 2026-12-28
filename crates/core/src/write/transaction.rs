@@ -206,7 +206,7 @@ pub(crate) async fn start_commit(
     let lock = super::lock::lock_provider_for(table);
     let locked = lock.lock().await?;
     let base_path = super::lock::table_base_path(table);
-    let failed = if detects_writers || table.heartbeats.others_open(&base_path, None, true) {
+    let failed = if detects_writers || table.heartbeats.others_open(&base_path, None) {
         let listed = super::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
         super::rollback::ensure_no_other_live_writer(table, listed).await?
     } else {
@@ -238,8 +238,6 @@ pub(crate) async fn start_commit(
     .await
     {
         Ok(()) => {
-            super::lock::completed_write_count(table)
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             drop(locked);
             fence
                 .refuse_other_writer(&instant, action, heartbeat_started)

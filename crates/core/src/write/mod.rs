@@ -497,8 +497,6 @@ pub(crate) struct WriteFence {
     heartbeats: std::sync::Arc<heartbeat::HeartbeatClient>,
     heartbeat_settings: heartbeat::HeartbeatSettings,
     scope: Option<std::sync::Weak<()>>,
-    completed_writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    completed_writes_before_listing: Option<u64>,
     /// Requested times of the completed commits the write plans from.
     planned_from: std::collections::HashSet<String>,
     listed: std::sync::Arc<crate::timeline::ListedInstants>,
@@ -528,8 +526,6 @@ impl WriteFence {
             heartbeats: table.heartbeats.clone(),
             heartbeat_settings: heartbeat::HeartbeatSettings::from_configs(&table.hudi_configs)?,
             scope: table.current_write_scope(),
-            completed_writes: lock::completed_write_count(table),
-            completed_writes_before_listing: table.completed_writes_before_listing,
             planned_from: table
                 .timeline
                 .completed_commits
@@ -567,10 +563,9 @@ impl WriteFence {
 
     /// Start the heartbeat of `instant` and store its fencing files, the
     /// metadata delta commit's among them, then release `critical_section` and
-    /// refuse the write if another writer has its instant time or, when it
-    /// looks for them, is writing too. A refused write removes the files it
-    /// stored; one that fails otherwise leaves them for the next write to roll
-    /// back.
+    /// refuse the write if another writer has its instant time or wrote what
+    /// its plan did not see. A refused write removes the files it stored; one
+    /// that fails otherwise leaves them for the next write to roll back.
     ///
     /// The heartbeat goes first, as in Java's `startCommit`, and the timeline is
     /// listed only once the requested file is stored; see
@@ -623,13 +618,10 @@ impl WriteFence {
                 return Err(conflict);
             }
         };
-        let everyone =
-            self.heartbeat_settings.detect_writers() || !self.is_alone_in_process(instant);
         let other = listing
             .as_ref()
             .ok()
-            .and_then(|listing| self.other_writer(listing, instant, &action))
-            .filter(|other| everyone || other.same_instant_time);
+            .and_then(|listing| self.other_writer(listing, instant, &action));
         let refusal = match &other {
             Some(other) => Some((other.refusal(instant), other.same_instant_time)),
             None => [&claimed, &inflight]
@@ -677,7 +669,8 @@ impl WriteFence {
         action: Action,
         started: bool,
     ) -> Result<()> {
-        if !self.heartbeat_settings.detect_writers() && self.is_alone_in_process(instant) {
+        let others_open = self.heartbeats.others_open(&self.base_path, Some(instant));
+        if !self.heartbeat_settings.detect_writers() && !others_open {
             return Ok(());
         }
         let Some(conflict) = self.find_other_writer(instant, &action).await? else {
@@ -688,19 +681,6 @@ impl WriteFence {
         }
         self.unfence(instant, action, MetadataClaim::None).await;
         Err(conflict.refusal(instant))
-    }
-
-    fn is_alone_in_process(&self, instant: &str) -> bool {
-        let staged = self.staged_start.is_some();
-        !self
-            .heartbeats
-            .others_open(&self.base_path, Some(instant), staged)
-            && (staged
-                || self.completed_writes_before_listing
-                    == Some(
-                        self.completed_writes
-                            .load(std::sync::atomic::Ordering::SeqCst),
-                    ))
     }
 
     /// Another writer's instant on the timeline as listed now: a pending data

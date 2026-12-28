@@ -9630,6 +9630,115 @@ async fn test_overlapping_writers_of_two_processes() {
     }
 }
 
+/// A write is refused by default when the timeline it lists after its first
+/// file shows a write its plan did not see: one of another process that planned
+/// with it, one that completed since, in the same partition or not, or a file of
+/// a failed write that landed late. The rows of the writes that report success
+/// are read once, and a refused write goes through when it is run again.
+#[tokio::test]
+async fn test_a_write_whose_plan_missed_another_write_is_refused() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Missed {
+        PlannedTogether,
+        Completed(&'static str),
+        LateFile,
+    }
+    use Missed::*;
+    const LATE: &str = "20260101000000000";
+    let is_requested = |path: &object_store::path::Path| {
+        path.as_ref().contains("/.hoodie/timeline/") && path.as_ref().ends_with(".commit.requested")
+    };
+    for metadata in [true, false] {
+        for missed in [PlannedTogether, Completed("nyc"), Completed("la"), LateFile] {
+            let ctx = format!("metadata table: {metadata}, {missed:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = create_table(dir.path(), metadata).await;
+            table.append([batch("sf", &[("a", 1)])]).await.unwrap();
+            let mut other = other_process(dir.path()).await;
+            let inner = table.file_system_view.storage.object_store.clone();
+            let run = async |table: &mut Table| table.upsert([batch("nyc", &[("n", 1)])]).await;
+
+            let (mut refused, mut reported) = (Vec::new(), vec![("a", 1)]);
+            match missed {
+                PlannedTogether => {
+                    let both = Arc::new(tokio::sync::Barrier::new(2));
+                    for writer in [&mut table, &mut other] {
+                        let both = both.clone();
+                        let wait = async move {
+                            both.wait().await;
+                        };
+                        let inner = writer.file_system_view.storage.object_store.clone();
+                        let store =
+                            BeforeRequestStore::before_put(inner, is_requested, wait.boxed());
+                        set_store(writer, store);
+                    }
+                    let (one, two) = futures::join!(run(&mut table), run(&mut other));
+                    assert!(one.is_err() || two.is_err(), "{ctx}: {one:?} {two:?}");
+                    if one.is_ok() || two.is_ok() {
+                        reported.push(("n", 1));
+                    }
+                    refused.extend([one.err(), two.err()].into_iter().flatten());
+                }
+                Completed(city) => {
+                    let id = if city == "la" { "o" } else { "n" };
+                    let write = async move {
+                        other.upsert([batch(city, &[(id, 1)])]).await.unwrap();
+                    };
+                    let store = BeforeRequestStore::before_put(inner, is_requested, write.boxed());
+                    set_store(&mut table, store.clone());
+                    refused.extend(run(&mut table).await.err());
+                    assert!(!store.is_armed(), "{ctx}");
+                    assert!(refused[0].to_string().contains("completed after"), "{ctx}");
+                    reported.push((id, 1));
+                }
+                LateFile => {
+                    let late = dir
+                        .path()
+                        .join(format!(".hoodie/timeline/{LATE}.commit.requested"));
+                    let land = async move { std::fs::write(late, "").unwrap() };
+                    let store = BeforeRequestStore::before_put(inner, is_requested, land.boxed());
+                    set_store(&mut table, store.clone());
+                    refused.extend(run(&mut table).await.err());
+                    assert!(!store.is_armed(), "{ctx}");
+                    assert!(refused[0].to_string().contains(LATE), "{ctx}");
+                }
+            }
+            assert!(!refused.is_empty(), "{ctx}");
+            for error in &refused {
+                assert!(
+                    is_conflict(error, WriteConflictReason::InstantLost, &["not committed"]),
+                    "{ctx}: {error}"
+                );
+            }
+            let read_both = async |rows: &[(&str, i64)]| {
+                for listing in ["true", "false"] {
+                    let options =
+                        ReadOptions::new().with_hudi_option("hoodie.metadata.enable", listing);
+                    assert_eq!(
+                        rows_with(dir.path(), &options).await,
+                        expected(rows),
+                        "{ctx}, {listing}"
+                    );
+                }
+            };
+            read_both(&reported).await;
+            assert_eq!(data_file_names(dir.path()).len(), reported.len(), "{ctx}");
+
+            run(&mut table).await.unwrap();
+            if !reported.contains(&("n", 1)) {
+                reported.push(("n", 1));
+            }
+            read_both(&reported).await;
+            let timeline = dir.path().join(".hoodie/timeline");
+            assert_eq!(
+                instant_files(&timeline, LATE),
+                Vec::<String>::new(),
+                "{ctx}"
+            );
+        }
+    }
+}
+
 /// A write verb that finds at its completion that another instant completed at
 /// its instant time, as one of a writer that does not look for others can, is
 /// refused and deletes its fencing files, which would make a Java writer roll

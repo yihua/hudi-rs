@@ -369,14 +369,9 @@ impl HeartbeatClient {
         }
     }
 
-    pub(crate) fn others_open(
-        self: &Arc<Self>,
-        base_path: &str,
-        instant: Option<&str>,
-        staged: bool,
-    ) -> bool {
+    pub(crate) fn others_open(self: &Arc<Self>, base_path: &str, instant: Option<&str>) -> bool {
         clients_on(base_path).iter().any(|client| {
-            let own = staged && Arc::ptr_eq(client, self);
+            let own = Arc::ptr_eq(client, self);
             locked(&client.state)
                 .running
                 .iter()
@@ -716,12 +711,12 @@ mod tests {
             .unwrap();
         let completing = client.mark_completing(instant);
         assert_eq!(opened_in_process(table, instant), Some(OpenedBy::WriteVerb));
-        assert!(client.others_open(table, None, true));
+        assert!(client.others_open(table, None));
         assert!(client.runs_scoped(instant));
         drop(completing);
         assert!(!client.runs_scoped(instant));
         assert_eq!(opened_in_process(table, instant), None);
-        assert!(!client.others_open(table, None, true));
+        assert!(!client.others_open(table, None));
     }
 
     /// A host suspend stops the monotonic clock but not the wall clock, so only
