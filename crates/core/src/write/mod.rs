@@ -1591,6 +1591,7 @@ pub(crate) async fn complete_updated_write(
                     &timezone,
                 )
                 .await
+                .map(Some)
             } else if task_table.is_metadata_table_enabled() {
                 metadata::write_metadata_commit(
                     task_storage.as_ref(),
@@ -1600,14 +1601,17 @@ pub(crate) async fn complete_updated_write(
                 )
                 .await
             } else {
-                Ok(())
+                Ok(None)
             };
-            if let Err(error) = metadata_commit {
-                for path in &written_paths_owned {
-                    let _ = task_storage.delete_file(path).await;
+            let metadata_commit = match metadata_commit {
+                Ok(metadata_commit) => metadata_commit,
+                Err(error) => {
+                    for path in &written_paths_owned {
+                        let _ = task_storage.delete_file(path).await;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
+            };
             let completion = if append::is_layout_two(&task_table) {
                 Some(append::generate_instant_time(&timezone).await)
             } else {
@@ -1618,6 +1622,7 @@ pub(crate) async fn complete_updated_write(
                 &instant_owned,
                 &action,
                 &written_paths_owned,
+                metadata_commit.as_deref(),
                 is_staged,
             )
             .await?;

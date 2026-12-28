@@ -239,10 +239,12 @@ of the two commits:
 A writer that does not list after its requested file, such as a Java writer, a
 compaction or an older hudi-rs, is seen only if its first file is stored before
 the listing. After that only the completion check finds it. By then both may
-have written metadata table files, which have the same names, so whichever
-write is refused may remove or have replaced files of the other: rows of the
-other write can be missing from reads through the metadata table until it is
-rebuilt.
+have written metadata table files at that instant time. A Java writer replaces
+the metadata table commit it finds there with its own. So a refused write
+deletes its data files and its metadata table files only when its own commit is
+still the only completed one there. Otherwise it leaves both, and readers may
+return its rows. A staged commit refused before it completes its metadata table
+commit leaves them too; the rollback of its instant removes them.
 
 A staged commit that finds a second action at its instant time is refused, and so
 is the rollback of its instant, since either would delete the other write's

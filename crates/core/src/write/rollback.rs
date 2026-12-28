@@ -838,7 +838,7 @@ async fn rollback_instant(
 }
 
 /// The file names on the MDT's active timeline, none when it has no timeline.
-async fn mdt_timeline_names(storage: &Storage) -> Result<Vec<String>> {
+pub(crate) async fn mdt_timeline_names(storage: &Storage) -> Result<Vec<String>> {
     let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
     match storage.list_files(Some(&mdt_timeline)).await {
         Ok(files) => Ok(files.into_iter().map(|file| file.name).collect()),

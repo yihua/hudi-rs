@@ -415,7 +415,8 @@ async fn bootstrap_empty_hfile_partition(
         HashMap::from([(partition_name.to_string(), stats)]),
         timezone,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Apply file additions and deletions to the metadata table files partition.
@@ -2760,17 +2761,21 @@ async fn write_stats_log_blocks(
 /// MDT partitions and commit once, like Java `commitInternal`. Completed bytes
 /// must be valid Avro `HoodieCommitMetadata` — Spark skips instants whose
 /// metadata does not parse, which drops MDT log files from the file slice.
+///
+/// Returns the name of the completed file, if it wrote one.
 pub(crate) async fn write_metadata_commit(
     storage: &Storage,
     instant: &str,
     partition_to_write_stats: HashMap<String, Vec<HoodieWriteStat>>,
     timezone: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if partition_to_write_stats.values().all(|s| s.is_empty()) {
-        return Ok(());
+        return Ok(None);
     }
     fence_metadata_commit(storage, instant).await?;
-    complete_metadata_commit(storage, instant, partition_to_write_stats, timezone).await
+    complete_metadata_commit(storage, instant, partition_to_write_stats, timezone)
+        .await
+        .map(Some)
 }
 
 /// Whether a write fences its metadata delta commit with its data instant,
@@ -2858,7 +2863,7 @@ pub(crate) async fn complete_metadata_commit(
     instant: &str,
     partition_to_write_stats: HashMap<String, Vec<HoodieWriteStat>>,
     timezone: &str,
-) -> Result<()> {
+) -> Result<String> {
     let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
     let metadata = HoodieCommitMetadata {
         version: Some(1),
@@ -2871,11 +2876,14 @@ pub(crate) async fn complete_metadata_commit(
     // Completion time is minted at completion, after the requested time (Java
     // generates it through the same monotonic skew-adjusting time generator).
     let completion = crate::write::append::generate_instant_time(timezone).await;
-    let completed_path = format!("{timeline}/{instant}_{completion}.deltacommit");
+    let completed = format!("{instant}_{completion}.deltacommit");
     storage
-        .put_file_if_absent(&completed_path, metadata.to_avro_bytes()?)
+        .put_file_if_absent(
+            &format!("{timeline}/{completed}"),
+            metadata.to_avro_bytes()?,
+        )
         .await?;
-    Ok(())
+    Ok(completed)
 }
 
 /// Convert a timeline instant to epoch millis for the record index.

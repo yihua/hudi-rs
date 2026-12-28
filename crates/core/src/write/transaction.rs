@@ -440,18 +440,7 @@ async fn ensure_only_action(
     instant: &str,
     step: &str,
 ) -> Result<()> {
-    let mut actions = files
-        .iter()
-        .filter(|file| super::is_at_instant(&file.name, instant))
-        .map(|file| {
-            let action = super::rollback::action_from_fencing_name(&file.name, instant);
-            match action.rsplit('.').next() {
-                None | Some("") => Action::Commit.as_ref().to_string(),
-                Some(action) => action.to_string(),
-            }
-        });
-    let first = actions.next();
-    if actions.all(|action| Some(&action) == first.as_ref()) {
+    if !has_two_actions(files, instant) {
         return Ok(());
     }
     if files
@@ -466,6 +455,22 @@ async fn ensure_only_action(
         "cannot {step} {instant}: another write has the same instant time, and its files would be \
          deleted too; once it has finished, read the table before writing again"
     )))
+}
+
+/// Whether `files` show two actions at `instant`.
+fn has_two_actions(files: &[FileMetadata], instant: &str) -> bool {
+    let mut actions = files
+        .iter()
+        .filter(|file| super::is_at_instant(&file.name, instant))
+        .map(|file| {
+            let action = super::rollback::action_from_fencing_name(&file.name, instant);
+            match action.rsplit('.').next() {
+                None | Some("") => Action::Commit.as_ref().to_string(),
+                Some(action) => action.to_string(),
+            }
+        });
+    let first = actions.next();
+    !actions.all(|action| Some(&action) == first.as_ref())
 }
 
 /// The action of the timeline file `name` when it is a data commit completed at
@@ -1425,7 +1430,7 @@ pub(crate) struct StagedCommit<'a> {
 /// that completed since it was requested. The schema is checked again against
 /// the table's latest, which a commit that completed meanwhile may have
 /// changed. On a refusal, what this commit wrote to the metadata table is rolled
-/// back, unless a commit completed at the instant time, which may have written it.
+/// back, unless another action has the instant time, which may have written it.
 pub(crate) async fn ensure_committable(
     table: &Table,
     instant: &str,
@@ -1470,6 +1475,7 @@ pub(crate) async fn ensure_committable(
         && !files
             .iter()
             .any(|file| completed_action(&file.name, instant).is_some())
+        && !has_two_actions(&files, instant)
         && table.is_metadata_table_enabled()
     {
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
@@ -1484,7 +1490,9 @@ pub(crate) async fn ensure_committable(
 ///
 /// A refusal stops the heartbeat, rolls back what the write stored in the
 /// metadata table and deletes `written_paths`, then, when no rollback is to
-/// follow, a write verb's fencing files; see `docs/writer-design.md` §3.2. A
+/// follow, a write verb's fencing files; see `docs/writer-design.md` §3.2.
+/// Beside another action, the first two happen only when `metadata_commit`, the
+/// completed file of this write's metadata table commit, is the only one there. A
 /// staged commit passes no paths and leaves its files to its caller's
 /// rollback, but for the fencing files when another commit completed at its
 /// instant time. An action that is not a data write of the table, as a compaction
@@ -1494,6 +1502,7 @@ pub(crate) async fn ensure_not_rolled_back(
     instant: &str,
     action: &Action,
     written_paths: &[String],
+    metadata_commit: Option<&str>,
     is_staged: bool,
 ) -> Result<()> {
     if !is_staged_action(table, action.as_ref()) {
@@ -1527,8 +1536,28 @@ pub(crate) async fn ensure_not_rolled_back(
             "instant {instant} was not committed because another commit completed it"
         )));
     }
+    let beside_another = at_instant.iter().any(|name| !own.contains(name));
+    // Spark replaces a metadata table commit it finds at its instant time, so
+    // unless this write's is the only one there, the files are the other write's.
+    // The data files stay with them, since either may list these.
+    if beside_another
+        && table.is_metadata_table_enabled()
+        && super::rollback::mdt_timeline_names(storage)
+            .await?
+            .iter()
+            .filter(|name| name.starts_with(&format!("{instant}_")))
+            .ne(metadata_commit)
+    {
+        table.heartbeats.release(instant);
+        if !is_staged {
+            unfence_refused(table, instant, action.clone()).await;
+        }
+        return Err(CoreError::instant_lost(format!(
+            "instant {instant} was not committed because another write has the same instant time"
+        )));
+    }
     // Whether nothing else will remove the instant's fencing files.
-    let (refusal, unfences) = if at_instant.iter().any(|name| !own.contains(name)) {
+    let (refusal, unfences) = if beside_another {
         ("another write has the same instant time", true)
     } else if !own.iter().all(|name| at_instant.contains(&name)) {
         (
