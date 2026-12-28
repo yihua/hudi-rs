@@ -1,0 +1,10 @@
+name: Probe
+on: [push]
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: cargo test -p hudi-core --no-default-features --test zz_probe -- --nocapture --test-threads=1
