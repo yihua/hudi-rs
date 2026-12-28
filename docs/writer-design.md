@@ -149,7 +149,8 @@ The data-writing work between the two sections runs outside any lock.
 A table supports one writer handle at a time, including across `Table`
 handles in the same process. A write refuses `hoodie.write.concurrency.mode`
 other than `SINGLE_WRITER` and `hoodie.write.lock.provider` other than
-`InProcessLockProvider`, which it cannot honor. The lock does not make
+`InProcessLockProvider`, which it cannot honor. Both describe the writer, so a
+supported value passed when opening the table replaces a stored one. The lock does not make
 concurrent writers safe, since it spans one process and planning reads a
 snapshot taken before the request section; a second writer is refused instead:
 

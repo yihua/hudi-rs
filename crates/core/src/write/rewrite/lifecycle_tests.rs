@@ -2515,36 +2515,78 @@ async fn test_single_writer_refuses_unsupported_settings() {
             .unwrap_or_else(|e| panic!("{key}={value}: {e}"));
     }
 
-    // A table that already stores one stays refused, naming the key: a write
-    // refuses it, and a handle passing another value fails to open, since the
-    // value conflicts with the stored one.
-    let key = "hoodie.write.concurrency.mode";
+    // A table that already stores them stays refused, naming each one and the
+    // option to pass, until the handle passes a supported value for each.
+    const MODE: &str = "hoodie.write.concurrency.mode";
+    const PROVIDER: &str = "hoodie.write.lock.provider";
+    let single_writer = (MODE, "SINGLE_WRITER");
+    let in_process = (
+        PROVIDER,
+        "org.apache.hudi.core.transaction.lock.InProcessLockProvider",
+    );
     let properties = dir.path().join(".hoodie/hoodie.properties");
     let mut text = std::fs::read_to_string(&properties).unwrap();
-    text.push_str(&format!("{key}=OPTIMISTIC_CONCURRENCY_CONTROL\n"));
-    std::fs::write(&properties, text).unwrap();
+    text.push_str(&format!(
+        "{MODE}=OPTIMISTIC_CONCURRENCY_CONTROL\n\
+         {PROVIDER}=org.apache.hudi.client.transaction.lock.FileSystemBasedLockProvider\n"
+    ));
+    std::fs::write(&properties, &text).unwrap();
     let before = timeline();
-    let mut stored = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-    let error = stored
+    let path = dir.path().to_str().unwrap();
+    for (options, blocked) in [
+        (vec![], vec![single_writer, in_process]),
+        (vec![single_writer], vec![in_process]),
+        (vec![in_process], vec![single_writer]),
+    ] {
+        let mut stored = Table::new_with_options(path, options.clone())
+            .await
+            .unwrap();
+        let error = stored
+            .append([batch(&[("d", "sf", 4, 0)])])
+            .await
+            .unwrap_err();
+        let CoreError::Unsupported(message) = &error else {
+            panic!("{options:?}: {error}");
+        };
+        for (key, value) in [single_writer, in_process] {
+            assert_eq!(
+                message.contains(&format!("{key}={value}")),
+                blocked.contains(&(key, value)),
+                "{options:?}: {message}"
+            );
+        }
+    }
+    for (key, value) in [
+        (MODE, "NON_BLOCKING_CONCURRENCY_CONTROL"),
+        (
+            PROVIDER,
+            "org.apache.hudi.aws.transaction.lock.DynamoDBBasedLockProvider",
+        ),
+        ("hoodie.table.type", "MERGE_ON_READ"),
+    ] {
+        let error = Table::new_with_options(path, [single_writer, (key, value)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                CoreError::Config(crate::config::error::ConfigError::ConflictingTableProperties(details))
+                    if details.contains(key) && (key == MODE || !details.contains(MODE))
+            ),
+            "{error}"
+        );
+    }
+    assert_eq!(timeline(), before);
+
+    let mut overridden = Table::new_with_options(path, [single_writer, in_process])
+        .await
+        .unwrap();
+    overridden
         .append([batch(&[("d", "sf", 4, 0)])])
         .await
-        .unwrap_err();
-    assert!(
-        matches!(&error, CoreError::Unsupported(message) if message.contains(key)),
-        "{error}"
-    );
-    let error = Table::new_with_options(dir.path().to_str().unwrap(), [(key, "single_writer")])
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            CoreError::Config(crate::config::error::ConfigError::ConflictingTableProperties(details))
-                if details.contains(key)
-        ),
-        "{error}"
-    );
-    assert_eq!(timeline(), before);
+        .unwrap();
+    assert_eq!(timeline().len(), before.len() + 3);
+    assert_eq!(std::fs::read_to_string(&properties).unwrap(), text);
 }
 
 /// `(id, city, ts, v)` of every merged row, whatever read settings the table holds.

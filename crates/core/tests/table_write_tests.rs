@@ -1614,7 +1614,8 @@ async fn test_cow_upsert_natural_delete_applies_and_stale_upsert_skips_rewrite()
 
 /// File group reader version 1 returns rows marked deleted, so merge-on-read
 /// writes that persist what the reader merged refuse it before they touch the
-/// timeline. Keyed writes, which only append to the logs, still run.
+/// timeline. Keyed writes, which only append to the logs, still run. The version
+/// passed when opening the table replaces a stored one.
 #[tokio::test]
 async fn test_mor_writes_of_merged_rows_refuse_reader_version_one() {
     let dir = tempdir().unwrap();
@@ -1686,6 +1687,21 @@ async fn test_mor_writes_of_merged_rows_refuse_reader_version_one() {
         .upsert([ordered_flagged_batch(vec![("a", 5, 1, false)])])
         .await
         .unwrap();
+
+    let properties = dir.path().join(".hoodie/hoodie.properties");
+    let mut text = std::fs::read_to_string(&properties).unwrap();
+    text.push_str("hoodie.read.file.group.reader.version=1\n");
+    std::fs::write(&properties, text).unwrap();
+    let mut stored = Table::new(base_uri).await.unwrap();
+    let error = stored.compact().await.unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Unsupported(message)
+            if message.contains("hoodie.read.file.group.reader.version=2")),
+        "{error}"
+    );
+    let error = open("3").await.read(&ReadOptions::new()).await.unwrap_err();
+    assert!(matches!(&error, CoreError::Config(_)), "{error}");
+
     let mut version_two = open("2").await;
     assert!(
         version_two

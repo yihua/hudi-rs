@@ -55,6 +55,7 @@ use crate::table::Table;
 
 const CONCURRENCY_MODE_KEY: &str = "hoodie.write.concurrency.mode";
 const LOCK_PROVIDER_KEY: &str = "hoodie.write.lock.provider";
+const SINGLE_WRITER: &str = "SINGLE_WRITER";
 /// Java `InProcessLockProvider`, under its current and its pre-1.3.0 name.
 const IN_PROCESS_LOCK_PROVIDERS: [&str; 2] = [
     "org.apache.hudi.core.transaction.lock.InProcessLockProvider",
@@ -203,24 +204,34 @@ pub(crate) fn ensure_supported_concurrency(configs: &HudiConfigs) -> Result<()> 
 pub(crate) fn ensure_supported_concurrency_options(
     options: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
-    if let Some(mode) = options.get(CONCURRENCY_MODE_KEY)
-        && !mode.eq_ignore_ascii_case("SINGLE_WRITER")
-    {
-        return Err(CoreError::Unsupported(format!(
-            "{CONCURRENCY_MODE_KEY}={mode} is not supported: hudi-rs writes as a single \
-             writer (SINGLE_WRITER)"
-        )));
+    let (refused, supported): (Vec<String>, Vec<String>) = [
+        (CONCURRENCY_MODE_KEY, SINGLE_WRITER),
+        (LOCK_PROVIDER_KEY, IN_PROCESS_LOCK_PROVIDERS[0]),
+    ]
+    .into_iter()
+    .filter_map(|(key, supported)| {
+        let value = options.get(key)?;
+        (!is_supported_concurrency_setting(key, value))
+            .then(|| (format!("{key}={value}"), format!("{key}={supported}")))
+    })
+    .unzip();
+    if refused.is_empty() {
+        return Ok(());
     }
-    if let Some(provider) = options.get(LOCK_PROVIDER_KEY)
-        && !IN_PROCESS_LOCK_PROVIDERS.contains(&provider.as_str())
-    {
-        return Err(CoreError::Unsupported(format!(
-            "{LOCK_PROVIDER_KEY}={provider} is not supported: hudi-rs takes only the \
-             in-process lock ({})",
-            IN_PROCESS_LOCK_PROVIDERS[0]
-        )));
+    Err(CoreError::Unsupported(format!(
+        "Not supported: {}. hudi-rs writes as a single writer with the in-process lock. If \
+         nothing else writes to the table, pass the options {}",
+        refused.join(" and "),
+        supported.join(" and ")
+    )))
+}
+
+pub(crate) fn is_supported_concurrency_setting(key: &str, value: &str) -> bool {
+    match key {
+        CONCURRENCY_MODE_KEY => value.eq_ignore_ascii_case(SINGLE_WRITER),
+        LOCK_PROVIDER_KEY => IN_PROCESS_LOCK_PROVIDERS.contains(&value),
+        _ => false,
     }
-    Ok(())
 }
 
 #[cfg(test)]
