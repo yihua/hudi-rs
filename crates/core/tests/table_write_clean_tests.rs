@@ -32,6 +32,7 @@ use hudi_core::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use hudi_core::metadata::compaction::{CompactionOperation, CompactionPlan};
 use hudi_core::metadata::rollback::{HoodieInstantInfo, HoodieRollbackPlan};
 use hudi_core::table::{CleanPlan, CleanResult, ReadOptions, SavepointOptions, Table};
+use hudi_test::SampleTable;
 use tempfile::tempdir;
 
 const LATEST_VERSION_ONLY: &[(&str, &str)] = &[
@@ -61,8 +62,18 @@ fn row_in(city: &str, value: i64) -> RecordBatch {
 }
 
 async fn create(dir: &Path, table_type: TableTypeValue, metadata_table: bool) -> Table {
+    create_version(9, dir, table_type, metadata_table).await
+}
+
+async fn create_version(
+    version: isize,
+    dir: &Path,
+    table_type: TableTypeValue,
+    metadata_table: bool,
+) -> Table {
     Table::create(dir.to_str().unwrap())
         .with_table_name("trips")
+        .with_table_version(version)
         .with_table_type(table_type)
         .with_record_key_fields(["id"])
         .with_partition_fields(["city"])
@@ -715,11 +726,18 @@ fn restore(files: &[(PathBuf, Vec<u8>)]) {
 /// finds nothing, so the metadata table no longer lists the files either.
 #[tokio::test]
 async fn test_clean_deletes_the_planned_files() {
-    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+    let cases = [8, 9].into_iter().flat_map(|version| {
+        [
+            (version, TableTypeValue::CopyOnWrite),
+            (version, TableTypeValue::MergeOnRead),
+        ]
+    });
+    for (version, table_type) in cases {
         for metadata_table in [false, true] {
             let is_mor = table_type == TableTypeValue::MergeOnRead;
             let dir = tempdir().unwrap();
-            let mut table = create(dir.path(), table_type.clone(), metadata_table).await;
+            let mut table =
+                create_version(version, dir.path(), table_type.clone(), metadata_table).await;
             let mut t = upserts(&mut table, 0..2).await;
             if is_mor {
                 table.compact().await.unwrap();
@@ -789,6 +807,23 @@ async fn test_clean_deletes_the_planned_files() {
     }
 }
 
+#[tokio::test]
+async fn test_clean_refused_on_table_version_6() {
+    let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+    let before = all_files(Path::new(&path));
+    let planned = plan(Path::new(&path), LATEST_VERSION_ONLY).await;
+    assert!(
+        matches!(planned, Err(CoreError::Unsupported(_))),
+        "{planned:?}"
+    );
+    let cleaned = clean(Path::new(&path), LATEST_VERSION_ONLY).await;
+    assert!(
+        matches!(cleaned, Err(CoreError::Unsupported(_))),
+        "{cleaned:?}"
+    );
+    assert_eq!(all_files(Path::new(&path)), before);
+}
+
 /// What the metadata table's commit for `instant` wrote, by its partition.
 fn metadata_table_commit(dir: &Path, instant: &str) -> HashMap<String, Vec<HoodieWriteStat>> {
     let timeline = std::fs::read_dir(dir.join(METADATA_TIMELINE)).unwrap();
@@ -840,9 +875,11 @@ fn read_paths(dir: &Path, files: &BTreeMap<String, Vec<String>>) -> BTreeSet<Str
 async fn test_clean_finishes_a_pending_clean() {
     // What the stop left: the plan alone; some of the files deleted; the files
     // gone and the metadata table half written; that too, but complete.
-    for stopped_at in 0..4 {
+    let cases = (0..4).flat_map(|stopped_at| [(8, stopped_at), (9, stopped_at)]);
+    for (version, stopped_at) in cases {
         let dir = tempdir().unwrap();
-        let mut table = create(dir.path(), TableTypeValue::CopyOnWrite, true).await;
+        let mut table =
+            create_version(version, dir.path(), TableTypeValue::CopyOnWrite, true).await;
         let t = upserts(&mut table, 0..4).await;
         let files = files_of(dir.path(), &[&t[0], &t[1], &t[2]]);
         let saved = read_all(dir.path(), &files);
