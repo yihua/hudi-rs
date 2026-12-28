@@ -1327,10 +1327,9 @@ class HudiTable:
         Raises:
             HudiWriteConflictError: If the instant completed without the files of
                 ``statuses``: another process completed a write of its own at the same
-                instant time, or it was committed with other statuses. On a table
-                without a metadata table, reads may already return the rows of those
-                files, so read the table before writing them again. Also as
-                :meth:`commit`.
+                instant time, or it was committed with other statuses. Reads may already
+                return the rows of those files, so read the table before writing them
+                again. Also as :meth:`commit`.
             HudiCoreError: If a status's file does not exist, or as :meth:`commit`.
         """
         ...

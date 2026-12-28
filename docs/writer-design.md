@@ -198,17 +198,17 @@ to find another. On table version 8 and later:
   table has a metadata table or the action is the same, the refused write leaves
   its data files and the metadata table, whose files at that instant time may be
   that commit's. The check
-  narrows the window rather than closing it: completion and rollback in
-  different processes are not mutually excluded.
+  does not close the gap: completion and rollback in different processes are
+  not mutually excluded.
 - **Start guard.** A pending write that this process does not have open is
   rolled back (§3.4), unless its writer keeps a heartbeat and it is live; the
   write that found it then fails with `WriteConflict`. Reading the heartbeat
   costs a request only when a write is pending.
 
-So two processes that write at once can both succeed with the rows of one lost,
-as in Java, and a write rolls back an instant another process has open. If that
-instant's commit is already past its completion check, it reports success, and
-the rollback deletes its data files.
+So two processes that write at the same time can both report success while one
+loses rows, as in Java. A write rolls back an instant another process has open.
+When it stores the rollback plan after that instant's completion check, the
+commit reports success, and the rollback deletes its data files.
 
 Two processes can mint the same instant time, within one millisecond or after a
 clock is set back. The markers, the metadata table files and the heartbeat are
