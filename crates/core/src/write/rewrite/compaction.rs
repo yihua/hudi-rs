@@ -971,9 +971,9 @@ mod tests {
         assert_eq!((row_b.3, row_b.4), (21, later.requested_time.unwrap()));
     }
 
-    /// A compaction is pending as a `compaction` and completes as a `commit`.
-    /// Rolling back a completed one finds no pending write: it returns `false`
-    /// and leaves every file of the table.
+    /// A compaction is pending as a `compaction` and completes as a `commit`, and
+    /// a savepoint of it has its instant time. Rolling back a completed one finds
+    /// no pending write: it returns `false` and leaves every file of the table.
     #[tokio::test]
     async fn test_rollback_of_a_completed_compaction_changes_nothing() {
         fn files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
@@ -986,16 +986,35 @@ mod tests {
                 }
             }
         }
-        for metadata in ["true", "false"] {
+        for (metadata, savepoint) in [(true, false), (false, false), (false, true)] {
+            let ctx = format!("metadata table: {metadata}, savepoint: {savepoint}");
             let dir = tempfile::tempdir().unwrap();
-            let mut table = mor_table(dir.path(), &[("hoodie.metadata.enable", metadata)]).await;
+            let mut table = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_table_type(TableTypeValue::MergeOnRead)
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"])
+                .with_ordering_fields(["ts"])
+                .with_metadata_table_enabled(metadata)
+                .create()
+                .await
+                .unwrap();
             table
                 .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
                 .await
                 .unwrap();
             table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
             let instant = table.compact().await.unwrap().requested_time.unwrap();
-            assert_eq!(completed_commits(dir.path()).len(), 1);
+            assert_eq!(completed_commits(dir.path()).len(), 1, "{ctx}");
+            if savepoint {
+                let timeline = dir.path().join(".hoodie/timeline");
+                for name in [
+                    format!("{instant}.savepoint.inflight"),
+                    format!("{instant}_{instant}.savepoint"),
+                ] {
+                    std::fs::write(timeline.join(name), "").unwrap();
+                }
+            }
             let state = |mut found: Vec<std::path::PathBuf>| {
                 files(dir.path(), &mut found);
                 found.sort();
@@ -1003,13 +1022,13 @@ mod tests {
             };
             let before = (state(Vec::new()), snapshot(&table).await);
 
-            let rolled_back = table.rollback(&instant).await.unwrap();
+            let rolled_back = table.rollback(&instant).await;
 
-            assert!(!rolled_back, "metadata table: {metadata}");
+            assert!(matches!(rolled_back, Ok(false)), "{ctx}: {rolled_back:?}");
             let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
             for table in [&table, &reader] {
                 let after = (state(Vec::new()), snapshot(table).await);
-                assert_eq!(after, before, "metadata table: {metadata}");
+                assert_eq!(after, before, "{ctx}");
             }
         }
     }
