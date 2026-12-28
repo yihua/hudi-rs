@@ -174,15 +174,19 @@ fn record_float_values<T: Array>(
     nan_columns: &mut NanColumns,
     is_nan: impl Fn(usize) -> bool,
 ) {
+    let (mut has_nan, mut has_non_nan) = (false, false);
     for row in 0..values.len() {
-        if !values.is_valid(row) {
-            continue;
+        if values.is_valid(row) {
+            let nan = is_nan(row);
+            has_nan |= nan;
+            has_non_nan |= !nan;
         }
-        if is_nan(row) {
-            nan_columns.has_nan.insert(name.to_string());
-        } else {
-            nan_columns.has_non_nan.insert(name.to_string());
-        }
+    }
+    if has_nan {
+        nan_columns.has_nan.insert(name.to_string());
+    }
+    if has_non_nan {
+        nan_columns.has_non_nan.insert(name.to_string());
     }
 }
 
@@ -291,12 +295,12 @@ pub(crate) fn column_ranges_from_parquet_metadata(
             if nan_columns.contains_only_nan(&column_name) && !acc.stats_unavailable {
                 match type_by_name.get(column_name.as_str()) {
                     Some(DataType::Float32) => {
-                        acc.min = Some(ColumnStatValue::Float(f32::INFINITY));
+                        acc.min = Some(ColumnStatValue::Float(f32::NEG_INFINITY));
                         acc.max = Some(ColumnStatValue::Float(f32::INFINITY));
                         acc.range_incomplete = false;
                     }
                     Some(DataType::Float64) => {
-                        acc.min = Some(ColumnStatValue::Double(f64::INFINITY));
+                        acc.min = Some(ColumnStatValue::Double(f64::NEG_INFINITY));
                         acc.max = Some(ColumnStatValue::Double(f64::INFINITY));
                         acc.range_incomplete = false;
                     }
