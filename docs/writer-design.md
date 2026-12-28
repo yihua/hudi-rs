@@ -244,22 +244,25 @@ the metadata table commit it finds there with its own. So a refused write
 deletes its data files and the metadata table files of its instant time only
 when its own commit is still the only completed one there. Otherwise it leaves
 both. A staged commit refused before it completes its metadata table commit
-leaves them too; the rollback of its instant removes them, once no other action
-has the instant time.
+leaves them too. The rollback of its instant removes them only once no other
+action has the instant time. If the other write completed as a `commit`,
+`deltacommit` or `replacecommit`, they stay.
 
 On a table with a metadata table this has limits. Each needs a second writer that
 takes the same instant time, in the same millisecond, and does not list again:
 
-- The files a refused write leaves can be read once the other write completes:
-  those of an `append` without the metadata table, and those of an `upsert`,
-  `delete` or `overwrite` through it too.
+- The files a refused write leaves can be read once the other write completes as
+  a `commit`, `deltacommit` or `replacecommit`: those of an `append` without the
+  metadata table, and those of an `upsert`, `delete` or `overwrite` through it
+  too. Beside another action, such as a clean or a rollback, they can be read
+  once the instant time is older than the active timeline.
 - The metadata table files a refused write deletes include those of a metadata
-  table commit the other write has not completed yet. The other write's rows are
-  then missing from reads through the metadata table.
+  table commit the other write has not completed yet. The other write's rows can
+  then be missing from reads through the metadata table.
 - An `append` that finds the fencing files of its metadata table commit already
   there deletes its data files, but not the metadata table log that lists them,
   nor its two timeline files. Once the other write completes, reads through the
-  metadata table fail.
+  metadata table fail, and Spark can roll the other write back.
 - hudi-rs names its metadata table log files by file group and instant time only.
   When the other writer is a compaction or an older hudi-rs, one write can
   replace the other's log file, and the rows of the write that completes can be
@@ -271,12 +274,14 @@ files. Both look for it in the timeline listing they already make. A commit list
 the timeline once more before it deletes a marked file its statuses do not name,
 or metadata table files of its instant, so it also sees a write that stored its
 first file since. Readers can count the rows of a refused staged commit's data
-files once the other write completes, since its instant time is then that of a
-completed commit; without a metadata table they always do. `recommit` of an instant that
+files once the other write completes as a `commit`, `deltacommit` or
+`replacecommit`, since its instant time is then that of a completed commit.
+Without a metadata table they then always do. `recommit` of an instant that
 completed reads the commit file and fails with `WriteConflict` when it does not
 hold the caller's files. That is one request, or two when both writes completed,
 made only in this case: a commit, and a `recommit` of an instant that is still
-inflight, make none for it.
+inflight, make none for it. Given no files to compare, `recommit` can take the
+other write's commit for the caller's and report success.
 
 `hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
 writer in another process that keeps a heartbeat, and fail. It adds a
