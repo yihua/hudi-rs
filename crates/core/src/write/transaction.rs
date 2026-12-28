@@ -428,8 +428,10 @@ fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitS
 
 /// Refuse `instant` when `files` show two actions at its instant time: its
 /// markers, metadata table files and heartbeat, all named by the instant time,
-/// may then be another write's.
-fn ensure_only_action(
+/// may then be another write's. Compares names, since [`Instant`] does not parse
+/// every action of a Java writer, such as `clustering`. The heartbeat is left to
+/// the other write, unless that has completed.
+async fn ensure_only_action(
     table: &Table,
     files: &[FileMetadata],
     instant: &str,
@@ -437,18 +439,40 @@ fn ensure_only_action(
 ) -> Result<()> {
     let mut actions = files
         .iter()
-        .filter_map(|file| file.name.parse::<Instant>().ok())
-        .filter(|parsed| parsed.requested_time == instant)
-        .map(|parsed| parsed.action);
+        .filter(|file| super::is_at_instant(&file.name, instant))
+        .map(|file| {
+            let action = super::rollback::action_from_fencing_name(&file.name, instant);
+            match action.rsplit('.').next() {
+                None | Some("") => Action::Commit.as_ref().to_string(),
+                Some(action) => action.to_string(),
+            }
+        });
     let first = actions.next();
     if actions.all(|action| Some(&action) == first.as_ref()) {
         return Ok(());
     }
-    table.heartbeats.release(instant);
+    if files
+        .iter()
+        .any(|file| completed_action(&file.name, instant).is_some())
+    {
+        table.heartbeats.stop(instant).await;
+    } else {
+        table.heartbeats.release(instant);
+    }
     Err(CoreError::instant_lost(format!(
         "cannot {step} {instant}: another write has the same instant time, and its files would be \
          deleted too; once it has finished, read the table before writing again"
     )))
+}
+
+/// The action of the timeline file `name` when it is a data commit completed at
+/// `instant`.
+fn completed_action<'a>(name: &'a str, instant: &str) -> Option<&'a str> {
+    let (_, action) = name
+        .strip_prefix(instant)?
+        .strip_prefix('_')?
+        .split_once('.')?;
+    matches!(action, "commit" | "deltacommit" | "replacecommit").then_some(action)
 }
 
 /// [`ensure_inflight`], stopping the heartbeat of an instant that is no
@@ -824,8 +848,10 @@ pub(crate) async fn commit(
             );
             return Ok(write_result(instant, completion, &stats));
         }
+        if !matches!(state, CommitState::Completed) {
+            ensure_only_action(table, &files, instant, "commit").await?;
+        }
         let (started_action, inflight) = ensure_open(table, &state, instant).await?;
-        ensure_only_action(table, &files, instant, "commit")?;
         action = started_action.clone();
         if action == Action::ReplaceCommit {
             ensure_indexes_from_base_files_only(table, "replacecommits")?;
@@ -1290,7 +1316,7 @@ pub(crate) async fn rollback(table: &Table, instant: &str) -> Result<bool> {
             "cannot roll back {instant}: it is already completed"
         )));
     }
-    ensure_only_action(table, &files, instant, "roll back")?;
+    ensure_only_action(table, &files, instant, "roll back").await?;
     super::rollback::rollback_pending_write(table, &files, instant).await
 }
 
@@ -1305,7 +1331,7 @@ async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Res
     }
     let storage = table.file_system_view.storage.as_ref();
     if super::metadata::has_metadata_commit(storage, instant).await? {
-        ensure_only_action(table, &timeline_files(table).await?, instant, "commit")?;
+        ensure_only_action(table, &timeline_files(table).await?, instant, "commit").await?;
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
     }
     // Only this writer fences the instant's metadata commit, under the lock
@@ -1440,7 +1466,12 @@ pub(crate) async fn ensure_not_rolled_back(
             .split_once('.')?;
         matches!(completed, "commit" | "deltacommit" | "replacecommit").then_some(completed)
     });
-    let is_own_action = completed == Some(action.as_ref());
+    // A clustering completes as a replacecommit. A write verb checks before it
+    // stores its own completed file, so beside one that file is not its own.
+    let beside_pending = at_instant.iter().any(|name| {
+        !own.contains(name) && (name.ends_with(".requested") || name.ends_with(".inflight"))
+    });
+    let is_own_action = completed == Some(action.as_ref()) && (is_staged || !beside_pending);
     // The metadata table's files at the instant time may be that commit's.
     if is_own_action || (completed.is_some() && table.is_metadata_table_enabled()) {
         table.heartbeats.stop(instant).await;
@@ -2089,7 +2120,7 @@ async fn reconcile_against_markers(
         .map(|(path, _)| path)
         .collect();
     if !invalid.is_empty() {
-        ensure_only_action(table, &timeline_files(table).await?, instant, "commit")?;
+        ensure_only_action(table, &timeline_files(table).await?, instant, "commit").await?;
     }
     futures::stream::iter(invalid)
         .map(|path| async move { storage.delete_file(&path).await })

@@ -2061,6 +2061,138 @@ async fn test_staged_commit_keeps_the_files_of_a_write_at_its_instant_time() {
     }
 }
 
+/// A table service of a Java writer at a staged commit's instant time, whose
+/// action this crate does not parse: neither `commit` nor `rollback` goes on to
+/// the marker directory the two share.
+#[tokio::test]
+async fn test_staged_commit_keeps_the_files_of_a_table_service_at_its_instant_time() {
+    for metadata in [false, true] {
+        for service in ["clustering", "logcompaction", "indexing"] {
+            let ctx = format!("metadata table enabled: {metadata}, beside a {service}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = create_table(dir.path(), metadata).await;
+            commit_base(&mut table).await;
+            let instant = table
+                .start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap();
+            let status = stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await;
+            let marker = dir
+                .path()
+                .join(format!(".hoodie/.temp/{instant}/city=la/c.marker.CREATE"));
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            std::fs::write(&marker, "").unwrap();
+            let timeline = dir.path().join(".hoodie/timeline");
+            for state in ["requested", "inflight"] {
+                std::fs::write(timeline.join(format!("{instant}.{service}.{state}")), "").unwrap();
+            }
+            let on_timeline = instant_files(&timeline, &instant);
+            assert_eq!(on_timeline.len(), 4, "{ctx}");
+            let data_files = data_file_names(dir.path());
+
+            let committed = table
+                .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+                .await;
+            let rolled_back = table.rollback(&instant).await;
+            for (error, step) in [
+                (committed.unwrap_err(), "cannot commit"),
+                (rolled_back.unwrap_err(), "cannot roll back"),
+            ] {
+                let message = [step, "another write has the same instant time"];
+                assert!(
+                    is_conflict(&error, WriteConflictReason::InstantLost, &message),
+                    "{ctx}: {error}"
+                );
+            }
+            assert_eq!(instant_files(&timeline, &instant), on_timeline, "{ctx}");
+            assert_eq!(data_file_names(dir.path()), data_files, "{ctx}");
+            assert!(marker.exists(), "{ctx}");
+        }
+    }
+}
+
+/// A staged commit refused beside a completed commit stops its heartbeat and
+/// deletes it: the other write has ended, so the file is not that write's.
+#[tokio::test]
+async fn test_staged_commit_beside_a_completed_commit_deletes_its_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = detecting_table(dir.path(), false).await;
+    commit_base(&mut table).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await;
+    assert_eq!(heartbeat_files(dir.path()), std::slice::from_ref(&instant));
+    let completed = format!(".hoodie/timeline/{instant}_{instant}.replacecommit");
+    std::fs::write(dir.path().join(completed), "").unwrap();
+    table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
+}
+
+/// The same from a handle opened after a restart, which does not know that the
+/// instant is its own: a compaction completed there as a `commit`.
+#[tokio::test]
+async fn test_recommit_beside_a_completed_compaction_deletes_its_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_mor_table(dir.path(), false, true).await;
+    commit_file(&mut table, "sf", "group-0", &[("a", 1)]).await;
+    store_policy(dir.path(), DETECT_WRITERS);
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await;
+    drop(table);
+    let completed = format!(".hoodie/timeline/{instant}_{instant}.commit");
+    std::fs::write(dir.path().join(completed), "").unwrap();
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    table
+        .recommit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
+}
+
+/// A staged commit whose own completed file landed although its put failed, with
+/// a savepoint at its instant time since: `commit` and `rollback` say it is
+/// completed, and its fencing files stay.
+#[tokio::test]
+async fn test_staged_commit_that_completed_keeps_its_fencing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    commit_base(&mut table).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await;
+    let timeline = dir.path().join(".hoodie/timeline");
+    for name in [
+        format!("{instant}_{instant}.commit"),
+        format!("{instant}.savepoint.inflight"),
+        format!("{instant}_{instant}.savepoint"),
+    ] {
+        std::fs::write(timeline.join(name), "").unwrap();
+    }
+    let on_timeline = instant_files(&timeline, &instant);
+    assert_eq!(on_timeline.len(), 5);
+    let committed = table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await;
+    for error in [
+        committed.unwrap_err(),
+        table.rollback(&instant).await.unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("already completed"), "{error}");
+    }
+    assert_eq!(instant_files(&timeline, &instant), on_timeline);
+}
+
 /// Two writes of different actions that failed at one instant time: neither is
 /// rolled back by name, and the next write removes the files of both.
 #[tokio::test]
@@ -8569,6 +8701,8 @@ async fn one_instant_time(
         .filter(|name| name.contains("city=y"))
         .collect();
     assert_eq!(uncommitted, Vec::<String>::new(), "{ctx}");
+    let markers = marker_files(&dir.path().join(".hoodie/.temp").join(&instant));
+    assert_eq!(markers, Vec::<String>::new(), "{ctx}");
 
     for next in ["n1", "n2"] {
         for listing in ["true", "false"] {
@@ -8585,6 +8719,20 @@ async fn one_instant_time(
         read.sort();
     }
     assert_eq!(rollback_plans(dir.path()), 0, "{ctx}");
+}
+
+/// The files under `dir`, whose empty folders a local store keeps.
+fn marker_files(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            names.extend(marker_files(&path));
+        } else {
+            names.push(path.to_string_lossy().into_owned());
+        }
+    }
+    names
 }
 
 /// Paths of the data files under the partitions of the table in `dir`.
@@ -8932,10 +9080,17 @@ async fn test_a_write_beside_a_completed_instant_at_its_time_removes_its_files()
         (false, "replacecommit", false),
         (false, "replacecommit", true),
         (true, "replacecommit", false),
+        (false, "clustering", false),
+        (true, "clustering", false),
         (false, "rollback", false),
         (true, "rollback", false),
     ] {
-        for verb in [Verb::Append, Verb::Upsert] {
+        // A clustering completes as a replacecommit, the action of an overwrite.
+        let (verbs, completed) = match other {
+            "clustering" => ([Verb::Append, Verb::Overwrite], "replacecommit"),
+            other => ([Verb::Append, Verb::Upsert], other),
+        };
+        for verb in verbs {
             let ctx = format!(
                 "metadata table: {metadata}, {verb:?} beside a {other}, deletes fail: \
                  {deletes_fail}"
@@ -8950,6 +9105,13 @@ async fn test_a_write_beside_a_completed_instant_at_its_time_removes_its_files()
             let timeline = dir.path().join(".hoodie/timeline");
             let instant = Arc::new(std::sync::Mutex::new(String::new()));
             let (seen, stored_at) = (instant.clone(), timeline.clone());
+            let names = move |instant: &str| {
+                [
+                    format!("{instant}.{other}.inflight"),
+                    format!("{instant}.{other}.requested"),
+                    format!("{instant}_{instant}.{completed}"),
+                ]
+            };
             if deletes_fail {
                 let inner = table.file_system_view.storage.object_store.clone();
                 let store = DeleteFails(inner, |path| path.ends_with(".parquet"));
@@ -8968,11 +9130,7 @@ async fn test_a_write_beside_a_completed_instant_at_its_time_removes_its_files()
                     let instant = instant.clone();
                     async move {
                         let instant = instant.lock().unwrap().clone();
-                        for name in [
-                            format!("{instant}.{other}.requested"),
-                            format!("{instant}.{other}.inflight"),
-                            format!("{instant}_{instant}.{other}"),
-                        ] {
+                        for name in names(&instant) {
                             std::fs::write(stored_at.join(name), "").unwrap();
                         }
                     }
@@ -8987,13 +9145,8 @@ async fn test_a_write_beside_a_completed_instant_at_its_time_removes_its_files()
                 "{ctx}: {error}"
             );
             let instant = instant.lock().unwrap().clone();
-            let left = instant_files(&timeline, &instant);
-            assert_eq!(left.len(), 3, "{ctx}: {left:?}");
-            assert!(
-                left.iter().all(|name| name.contains(other)),
-                "{ctx}: {left:?}"
-            );
-            let may_be_the_commits = metadata && other == "replacecommit";
+            assert_eq!(instant_files(&timeline, &instant), names(&instant), "{ctx}");
+            let may_be_the_commits = metadata && completed == "replacecommit";
             let data_files = data_before.len() + usize::from(may_be_the_commits || deletes_fail);
             assert_eq!(data_file_names(dir.path()).len(), data_files, "{ctx}");
             assert_eq!(
