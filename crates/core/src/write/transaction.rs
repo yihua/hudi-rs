@@ -455,18 +455,26 @@ async fn ensure_only_action(
     )))
 }
 
-/// Whether `files` show two actions at `instant`.
+/// Whether `files` show two actions at `instant`. A compaction completes as a
+/// `commit`, and a savepoint has the instant time of the commit it keeps:
+/// neither is a second action.
 fn has_two_actions(files: &[FileMetadata], instant: &str) -> bool {
+    let compaction = format!("{instant}.compaction.");
+    let compacts = files.iter().any(|file| file.name.starts_with(&compaction));
     let mut actions = files
         .iter()
         .filter(|file| super::is_at_instant(&file.name, instant))
         .map(|file| {
+            if compacts && completed_action(&file.name, instant) == Some("commit") {
+                return "compaction".to_string();
+            }
             let action = super::rollback::action_from_fencing_name(&file.name, instant);
             match action.rsplit('.').next() {
                 None | Some("") => Action::Commit.as_ref().to_string(),
                 Some(action) => action.to_string(),
             }
-        });
+        })
+        .filter(|action| action != "savepoint");
     let first = actions.next();
     !actions.all(|action| Some(&action) == first.as_ref())
 }
