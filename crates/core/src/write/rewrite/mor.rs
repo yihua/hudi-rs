@@ -21,6 +21,8 @@
 //! groups the index locates, with inserts written to new base file groups.
 
 use super::*;
+use crate::file_group::reader_v2::record_context::{OrderingAccessor, RecordContext};
+use crate::file_group::reader_v2::record_merger::should_keep_newer_ordering;
 use std::sync::Arc;
 
 pub(super) struct MorFileLocation {
@@ -1103,7 +1105,9 @@ async fn mor_delete_copies(
 /// partition move (HoodieIndexUtils.mergeForPartitionUpdatesAndDeletionsIfNeeded):
 /// a cross-partition update that loses the event-time merge keeps the old row
 /// in its old partition. Returns the record keys whose incoming rows LOSE
-/// against the located slices (strictly lower ordering; ties move).
+/// against the located slices by [`should_keep_newer_ordering`] (ties move, and
+/// so does a delete marker without an ordering value). An ordering column of a
+/// type that rule cannot compare is an error.
 pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + Sync>(
     table: &Table,
     incoming: &RecordBatch,
@@ -1115,9 +1119,15 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
     if moved.is_empty() {
         return Ok(rejected);
     }
-    let Some(ordering_field) = ordering_fields.first() else {
+    if ordering_fields.is_empty() {
         return Ok(rejected);
+    }
+    let ctx = RecordContext {
+        ordering_field_names: ordering_fields.to_vec(),
+        ..Default::default()
     };
+    let new_orderings = comparable_orderings(&ctx, incoming)?;
+    let new_deletes = delete_marker_rows(incoming);
     let incoming_keys = hoodie_keys_for_batch(&table.hudi_configs, incoming, None)?;
     let mut incoming_row_by_key = HashMap::new();
     for (row, key) in incoming_keys.into_iter().enumerate() {
@@ -1134,17 +1144,7 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
         }
         let old_keys = keys(&old, MetaField::RecordKey.as_ref())?;
         let wanted: HashSet<&String> = moved_keys.iter().collect();
-        let (Some(old_ordering), Some(new_ordering)) = (
-            nested_column(&old, ordering_field)?,
-            nested_column(incoming, ordering_field)?,
-        ) else {
-            continue;
-        };
-        let cmp = arrow_ord::ord::make_comparator(
-            new_ordering.as_ref(),
-            old_ordering.as_ref(),
-            arrow_schema::SortOptions::default(),
-        )?;
+        let old_orderings = comparable_orderings(&ctx, &old)?;
         for (old_row, old_key) in old_keys.iter().enumerate() {
             if !wanted.contains(old_key) {
                 continue;
@@ -1152,12 +1152,36 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
             let Some(&new_row) = incoming_row_by_key.get(old_key) else {
                 continue;
             };
-            if cmp(new_row, old_row) == std::cmp::Ordering::Less {
+            if !should_keep_newer_ordering(
+                (false, old_orderings.value_at(old_row).as_ref()),
+                (
+                    new_deletes[new_row],
+                    new_orderings.value_at(new_row).as_ref(),
+                ),
+            ) {
                 rejected.insert(old_key.clone());
             }
         }
     }
     Ok(rejected)
+}
+
+/// The ordering values of `batch`, or an error when it has an ordering column of
+/// a type [`should_keep_newer_ordering`] cannot compare: without the values the
+/// newer row would always win.
+fn comparable_orderings<'b>(
+    ctx: &RecordContext,
+    batch: &'b RecordBatch,
+) -> Result<OrderingAccessor<'b>> {
+    let orderings = ctx.ordering_accessor(batch)?;
+    if matches!(orderings, OrderingAccessor::None) {
+        for field in &ctx.ordering_field_names {
+            if nested_column(batch, field)?.is_some() {
+                return Err(invalid_ordering_columns(&ctx.ordering_field_names));
+            }
+        }
+    }
+    Ok(orderings)
 }
 
 /// Merge-on-read delete log blocks encoded and not yet put, and the most held
