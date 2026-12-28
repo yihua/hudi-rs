@@ -1,0 +1,25 @@
+name: Probe
+on: [push]
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: fp/probe-1522-main, path: main}
+      - uses: actions/checkout@v7
+        with: {ref: fp/probe-1522-head, path: head}
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: |
+          for v in main head; do
+            (cd $v && cargo test --release -p hudi-core --no-default-features --test zz_probe --no-run)
+            cp $(ls -t $v/target/release/deps/zz_probe-* | grep -v "\\.d$" | head -1) bin-$v
+            rm -rf $v/target
+          done
+      - run: |
+          for round in 1 2 3 4 5; do for v in main head; do
+            ./bin-$v --ignored --nocapture --test-threads=1 cost_1522 | grep COST | sed "s/^.*COST/COST round $round $v/"
+          done; done
+          for v in main head; do
+            ./bin-$v --ignored --nocapture --test-threads=1 limit_1522 2>&1 | grep "LIMIT\|panicked" | sed "s/^.*LIMIT/LIMIT $v/"
+          done
