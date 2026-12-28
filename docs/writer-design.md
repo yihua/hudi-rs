@@ -224,6 +224,19 @@ its MDT files while its data files are stored: no reader trusts the MDT files
 before the MDT deltacommit completes, nor the data files before the data
 commit, and the MDT deltacommit is completed only once both are stored.
 
+The first commit of an unpartitioned table also stores
+`.hoodie_partition_metadata` at the table root, before the commit completes,
+with `partitionDepth=0`. Java's metadata table bootstrap
+(`HoodieBackedTableMetadataWriter#listAllPartitionsFromFilesystem`) lists the
+data files of a directory only if it holds that file, so without it a Spark
+write that builds the metadata table leaves the earlier rows out of default
+reads. Later commits neither check nor store it. The same bootstrap does not
+look below a directory that holds the file, so a file at the root of a
+partitioned table would hide every partition. It is therefore not stored when
+the table has partition fields, when the commit writes into a partition, or
+when the timeline already has a completed commit. A first commit that fails can
+leave the file behind, and the next first commit replaces it.
+
 MDT reads are **fenced by the data timeline** through the reader's
 `Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`). The
 reader admits completed actions on the active data timeline, including cleans,

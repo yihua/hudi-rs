@@ -7265,3 +7265,62 @@ async fn test_commit_schema_changed_after_first_check_refused() {
         assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
     }
 }
+
+#[tokio::test]
+async fn test_first_staged_commit_stores_the_root_partition_metadata() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for has_files in [true, false] {
+            let ctx = format!("{table_type:?} files: {has_files}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = create_table_with(dir.path(), true, false, table_type.clone()).await;
+            let instant = table
+                .start_commit(WriteOperationType::Insert)
+                .await
+                .unwrap();
+            let metadata = dir.path().join(".hoodie_partition_metadata");
+            let mut statuses = Vec::new();
+            if has_files {
+                statuses.push(stage(&table, &instant, "", "group-0", &[("a", 1)]).await);
+            }
+            assert!(!metadata.exists(), "{ctx}");
+            table
+                .commit(&instant, statuses, &schema(), &CommitOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&metadata).unwrap(),
+                format!("#partition metadata\ncommitTime={instant}\npartitionDepth=0\n"),
+                "{ctx}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_staged_commit_into_a_partition_stores_no_root_partition_metadata() {
+    for partitioned in [true, false] {
+        let ctx = format!("partition fields in the config: {partitioned}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table =
+            create_table_with(dir.path(), false, partitioned, TableTypeValue::CopyOnWrite).await;
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        table
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            dir.path()
+                .join("city=sf/.hoodie_partition_metadata")
+                .is_file(),
+            "{ctx}"
+        );
+        assert!(
+            !dir.path().join(".hoodie_partition_metadata").exists(),
+            "{ctx}"
+        );
+    }
+}

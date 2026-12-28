@@ -86,7 +86,7 @@ use crate::metadata::table::records::MetadataPartitionType;
 use crate::schema::delete::delete_record_list_avro_schema_json;
 use crate::storage::Storage;
 use crate::storage::error::StorageError;
-use crate::table::partition::PARTITION_METAFIELD_PREFIX;
+use crate::table::partition::{PARTITION_METAFIELD_PREFIX, is_table_partitioned};
 use crate::timeline::instant::{Action, Instant};
 use crate::util::concurrency::AbortOnDrop;
 
@@ -104,14 +104,43 @@ pub(crate) async fn ensure_partition_metadata(
         return Ok(());
     }
     let depth = partition_path.matches('/').count() + 1;
+    put_partition_metadata(storage, &meta_rel, depth, instant).await
+}
+
+async fn put_partition_metadata(
+    storage: &Storage,
+    meta_rel: &str,
+    depth: usize,
+    instant: &str,
+) -> Result<()> {
     // Java `Properties.store` format consumed by HoodiePartitionMetadata.
     let body = format!(
         "#partition metadata\n\
          commitTime={instant}\n\
          partitionDepth={depth}\n"
     );
-    storage.put_file(&meta_rel, body.into_bytes()).await?;
+    storage.put_file(meta_rel, body.into_bytes()).await?;
     Ok(())
+}
+
+pub(crate) async fn put_root_partition_metadata_on_first_commit(
+    table: &crate::table::Table,
+    instant: &str,
+    writes_partitions: bool,
+) -> Result<()> {
+    if writes_partitions
+        || !table.timeline.completed_commits.is_empty()
+        || is_table_partitioned(&table.hudi_configs)?
+    {
+        return Ok(());
+    }
+    put_partition_metadata(
+        table.file_system_view.storage.as_ref(),
+        PARTITION_METAFIELD_PREFIX,
+        0,
+        instant,
+    )
+    .await
 }
 
 /// Ensure `.hoodie_partition_metadata` exists for each partition in
@@ -1462,9 +1491,23 @@ pub(crate) async fn complete_updated_write(
         fences_metadata_commit,
         fenced_with_instant,
     } = updated;
-    if let Some(index_definitions) = index_definitions
-        && let Err(error) = index_definitions.put(storage.as_ref()).await
-    {
+    let writes_partitions = written_paths.iter().any(|path| path.contains('/'))
+        || staged.is_some_and(|staged| {
+            staged.stats.iter().any(|stat| {
+                stat.partition_path
+                    .as_deref()
+                    .is_some_and(|p| !p.is_empty())
+            })
+        });
+    let stored = async {
+        put_root_partition_metadata_on_first_commit(table, instant, writes_partitions).await?;
+        if let Some(index_definitions) = index_definitions {
+            index_definitions.put(storage.as_ref()).await?;
+        }
+        Ok::<_, CoreError>(())
+    }
+    .await;
+    if let Err(error) = stored {
         for path in written_paths {
             let _ = storage.delete_file(path).await;
         }
