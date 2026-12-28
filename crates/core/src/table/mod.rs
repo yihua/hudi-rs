@@ -3657,8 +3657,9 @@ impl Table {
     /// of `statuses`: another process completed a write of its own at the same
     /// instant time, or the instant was committed with other statuses.
     /// Readers may already return the rows of those files, so read the table
-    /// before writing them again. Given no statuses, the commit is not
-    /// checked. Fails if a status's file does not exist.
+    /// before writing them again. Given no statuses, only the handle that
+    /// started the instant can tell another write's commit from its own. Fails
+    /// if a status's file does not exist.
     ///
     /// The instant is opened on this handle before the timeline is read, so
     /// from then on no write verb in this process rolls it back. Under the

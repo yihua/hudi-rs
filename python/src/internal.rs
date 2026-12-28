@@ -2226,7 +2226,8 @@ impl HudiTable {
     /// ``instant``. A replacecommit replaces the partitions :meth:`start_commit`
     /// recorded. An instant that already completed keeps its commit and only has
     /// its markers deleted, if that commit holds the files of ``statuses``. Without
-    /// statuses, that is not checked.
+    /// statuses, only the ``HudiTable`` that started the instant can tell another
+    /// write's commit from its own.
     ///
     /// The table lock is in-process, so recommit an instant only once the writer
     /// that started it has stopped.

@@ -262,6 +262,9 @@ pub(crate) async fn start_commit(
         table.heartbeats.stop(&instant).await;
         return Err(error);
     }
+    table
+        .heartbeats
+        .record_staged(&instant, operation.commit_action_type(table.is_mor()));
     Ok(instant)
 }
 
@@ -473,6 +476,47 @@ fn completed_action<'a>(name: &'a str, instant: &str) -> Option<&'a str> {
         .strip_prefix('_')?
         .split_once('.')?;
     matches!(action, "commit" | "deltacommit" | "replacecommit").then_some(action)
+}
+
+/// Delete the fencing files of the refused `instant` of `action`, logging a
+/// failure.
+async fn unfence_refused(table: &Table, instant: &str, action: Action) {
+    let storage = table.file_system_view.storage.as_ref();
+    if let Err(error) =
+        super::delete_fencing_files(storage, &timeline_dir(table), instant, action).await
+    {
+        log::warn!("removing the fencing files of refused instant {instant} failed: {error}");
+    }
+}
+
+/// Refuse a staged instant this handle started when a commit of another action
+/// completed at its instant time, and delete its fencing files: they can no
+/// longer complete, and a Java writer, which rolls back by instant time alone,
+/// would take that commit for failed and revert it. While the other instant is
+/// only pending they stay, so that `recommit` does not take it for the caller's.
+async fn refuse_beside_completed(
+    table: &Table,
+    files: &[FileMetadata],
+    instant: &str,
+    step: &str,
+) -> Result<()> {
+    let Some(action) = table.heartbeats.staged_action(instant) else {
+        return Ok(());
+    };
+    let completed: Vec<&str> = files
+        .iter()
+        .filter_map(|file| completed_action(&file.name, instant))
+        .collect();
+    if completed.is_empty() || completed.contains(&action.as_ref()) {
+        return Ok(());
+    }
+    table.heartbeats.stop(instant).await;
+    // The action stays recorded, so that a later call is refused as well.
+    unfence_refused(table, instant, action).await;
+    Err(CoreError::instant_lost(format!(
+        "cannot {step} {instant}: another write has the same instant time and completed; read the \
+         table before writing again"
+    )))
 }
 
 /// [`ensure_inflight`], stopping the heartbeat of an instant that is no
@@ -839,6 +883,7 @@ pub(crate) async fn commit(
         let locked = lock.lock().await?;
         let files = timeline_files(table).await?;
         let state = commit_state(table, &files, instant);
+        refuse_beside_completed(table, &files, instant, "commit").await?;
         if matches!(state, CommitState::Completed) && recommit {
             drop(locked);
             let completion = completion_holding(table, &files, instant, &paths).await?;
@@ -846,6 +891,7 @@ pub(crate) async fn commit(
                 markers::delete_marker_dir(storage.as_ref(), instant),
                 table.heartbeats.stop(instant)
             );
+            table.heartbeats.forget_staged(instant);
             return Ok(write_result(instant, completion, &stats));
         }
         if !matches!(state, CommitState::Completed) {
@@ -981,6 +1027,7 @@ pub(crate) async fn commit(
     };
     let completed =
         complete_updated_write(table, instant, action, bytes, updated, &[], Some(staged)).await?;
+    table.heartbeats.forget_staged(instant);
     Ok(WriteResult {
         completion_time: completed.completion_time,
         ..result
@@ -1311,13 +1358,16 @@ pub(crate) async fn rollback(table: &Table, instant: &str) -> Result<bool> {
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
     let files = timeline_files(table).await?;
+    refuse_beside_completed(table, &files, instant, "roll back").await?;
     if matches!(commit_state(table, &files, instant), CommitState::Completed) {
         return Err(CoreError::Write(format!(
             "cannot roll back {instant}: it is already completed"
         )));
     }
     ensure_only_action(table, &files, instant, "roll back").await?;
-    super::rollback::rollback_pending_write(table, &files, instant).await
+    let rolled_back = super::rollback::rollback_pending_write(table, &files, instant).await?;
+    table.heartbeats.forget_staged(instant);
+    Ok(rolled_back)
 }
 
 /// Java `HoodieBackedTableMetadataWriter` on a retried commit: whatever an
@@ -1372,8 +1422,8 @@ pub(crate) struct StagedCommit<'a> {
 /// `committed_file_ids`. A replacecommit is also checked against the commits
 /// that completed since it was requested. The schema is checked again against
 /// the table's latest, which a commit that completed meanwhile may have
-/// changed. On a refusal of an instant that has not completed, what this
-/// commit wrote to the metadata table is rolled back.
+/// changed. On a refusal, what this commit wrote to the metadata table is rolled
+/// back, unless a commit completed at the instant time, which may have written it.
 pub(crate) async fn ensure_committable(
     table: &Table,
     instant: &str,
@@ -1382,6 +1432,7 @@ pub(crate) async fn ensure_committable(
     let storage = table.file_system_view.storage.as_ref();
     let files = timeline_files(table).await?;
     let state = commit_state(table, &files, instant);
+    refuse_beside_completed(table, &files, instant, "commit").await?;
     let checked = match ensure_open(table, &state, instant).await {
         Ok(_) => match ensure_not_rolling_back(table, &files, instant).await {
             Ok(()) => match ensure_no_conflict(table, &files, instant, staged.stats).await {
@@ -1414,7 +1465,9 @@ pub(crate) async fn ensure_committable(
         Err(error) => Err(error),
     };
     if checked.is_err()
-        && !matches!(state, CommitState::Completed)
+        && !files
+            .iter()
+            .any(|file| completed_action(&file.name, instant).is_some())
         && table.is_metadata_table_enabled()
     {
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
@@ -1431,7 +1484,8 @@ pub(crate) async fn ensure_committable(
 /// metadata table and deletes `written_paths`, then, when no rollback is to
 /// follow, a write verb's fencing files; see `docs/writer-design.md` §3.2. A
 /// staged commit passes no paths and leaves its files to its caller's
-/// rollback. An action that is not a data write of the table, as a compaction
+/// rollback, but for the fencing files when another commit completed at its
+/// instant time. An action that is not a data write of the table, as a compaction
 /// completing as a `commit`, is not checked.
 pub(crate) async fn ensure_not_rolled_back(
     table: &Table,
@@ -1451,32 +1505,21 @@ pub(crate) async fn ensure_not_rolled_back(
         .filter(|name| super::is_at_instant(name, instant))
         .collect();
     let storage = table.file_system_view.storage.as_ref();
-    let unfence = async || {
-        let dir = timeline_dir(table);
-        if let Err(error) =
-            super::delete_fencing_files(storage, &dir, instant, action.clone()).await
-        {
-            log::warn!("removing the fencing files of refused instant {instant} failed: {error}");
-        }
-    };
-    let completed = at_instant.iter().find_map(|name| {
-        let (_, completed) = name
-            .strip_prefix(instant)?
-            .strip_prefix('_')?
-            .split_once('.')?;
-        matches!(completed, "commit" | "deltacommit" | "replacecommit").then_some(completed)
-    });
+    let completed: Vec<&str> = at_instant
+        .iter()
+        .filter_map(|name| completed_action(name, instant))
+        .collect();
     // A clustering completes as a replacecommit. A write verb checks before it
     // stores its own completed file, so beside one that file is not its own.
     let beside_pending = at_instant.iter().any(|name| {
         !own.contains(name) && (name.ends_with(".requested") || name.ends_with(".inflight"))
     });
-    let is_own_action = completed == Some(action.as_ref()) && (is_staged || !beside_pending);
+    let is_own_action = completed.contains(&action.as_ref()) && (is_staged || !beside_pending);
     // The metadata table's files at the instant time may be that commit's.
-    if is_own_action || (completed.is_some() && table.is_metadata_table_enabled()) {
+    if is_own_action || (!completed.is_empty() && table.is_metadata_table_enabled()) {
         table.heartbeats.stop(instant).await;
-        if !is_own_action && !is_staged {
-            unfence().await;
+        if !is_own_action {
+            unfence_refused(table, instant, action.clone()).await;
         }
         return Err(CoreError::instant_lost(format!(
             "instant {instant} was not committed because another commit completed it"
@@ -1514,8 +1557,8 @@ pub(crate) async fn ensure_not_rolled_back(
     // A file that is still there needs the pending instant for a rollback to
     // find it, unless a completed commit at the instant time keeps it from
     // being pending.
-    if unfences && !is_staged && (deleted.is_ok() || completed.is_some()) {
-        unfence().await;
+    if !completed.is_empty() || (unfences && !is_staged && deleted.is_ok()) {
+        unfence_refused(table, instant, action.clone()).await;
     }
     Err(CoreError::instant_lost(format!(
         "instant {instant} was not committed because {refusal}"
