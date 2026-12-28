@@ -1915,6 +1915,38 @@ async fn compute_partition_stats_records(
             });
     }
 
+    // A surviving file without a record for a float column may hold only NaN.
+    for (partition, files) in &survivors {
+        for file in files {
+            for column in indexed_columns {
+                let (min_value, max_value) = match schema.field_with_name(column).map(|f| f.data_type()) {
+                    Ok(arrow_schema::DataType::Float32) => (
+                        ColumnStatValue::Float(f32::NEG_INFINITY),
+                        ColumnStatValue::Float(f32::INFINITY),
+                    ),
+                    Ok(arrow_schema::DataType::Float64) => (
+                        ColumnStatValue::Double(f64::NEG_INFINITY),
+                        ColumnStatValue::Double(f64::INFINITY),
+                    ),
+                    _ => continue,
+                };
+                let of_file = ranges.entry(partition.clone()).or_default().entry(file.clone()).or_default();
+                if of_file.iter().all(|r| &r.column_name != column) {
+                    of_file.push(ColumnRangeStats {
+                        column_name: column.clone(),
+                        range_known: false,
+                        min_value: Some(min_value),
+                        max_value: Some(max_value),
+                        value_count: 0,
+                        null_count: 0,
+                        total_size: 0,
+                        total_uncompressed_size: 0,
+                    });
+                }
+            }
+        }
+    }
+
     // Survivors decoded from the MDT and this commit's footer ranges merge in
     // the column's own type (Java FileFormatUtils.getColumnRangeInPartition).
     let coerce =
