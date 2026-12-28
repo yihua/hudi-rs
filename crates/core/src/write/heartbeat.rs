@@ -32,6 +32,7 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::error::CoreError;
 use crate::storage::Storage;
+use crate::timeline::instant::Action;
 use crate::util::concurrency::AbortOnDrop;
 
 /// Java `HoodieTableMetaClient.HEARTBEAT_FOLDER_NAME`.
@@ -243,6 +244,10 @@ struct ClientState {
     /// are deleted in the background; until then this handle reads them as
     /// expired.
     abandoned: HashSet<String>,
+    /// The action of each instant started with `Table::start_commit`, until this
+    /// handle completes it or rolls it back. It outlives the heartbeat and a
+    /// refusal, so every later call still knows which fencing files are its own.
+    staged: HashMap<String, Action>,
 }
 
 /// When a heartbeat was last stored.
@@ -447,6 +452,20 @@ impl HeartbeatClient {
     /// verb, as for an instant started with `Table::start_commit`.
     pub(crate) fn runs_unscoped(&self, instant: &str) -> bool {
         self.runs(instant, false)
+    }
+
+    pub(crate) fn record_staged(&self, instant: &str, action: Action) {
+        locked(&self.state)
+            .staged
+            .insert(instant.to_string(), action);
+    }
+
+    pub(crate) fn staged_action(&self, instant: &str) -> Option<Action> {
+        locked(&self.state).staged.get(instant).cloned()
+    }
+
+    pub(crate) fn forget_staged(&self, instant: &str) {
+        locked(&self.state).staged.remove(instant);
     }
 
     /// Whether a write verb running on this handle, or a clone of it, runs

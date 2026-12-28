@@ -190,7 +190,10 @@ to find another. On table version 8 and later:
   what it wrote to the metadata table, and a write verb deletes the data files
   it stored, since a rollback planned from the markers before a file was
   stored does not delete it; a staged commit leaves its files to the caller's
-  rollback. A write verb whose fencing file is gone, or whose instant time
+  rollback. Once a commit of another action completed at its instant time, a
+  staged commit deletes its fencing files instead; `commit`, `recommit` and
+  `rollback` check this too, on the handle that started it, since another handle
+  cannot tell whose the files are. A write verb whose fencing file is gone, or whose instant time
   another action has, then deletes its own fencing files too: nothing else
   would, and beside a completed commit they make a Java writer roll it back. It
   keeps them when a data file could not be deleted, for the next write to roll
