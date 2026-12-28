@@ -226,7 +226,7 @@ following Java's write client:
    deleted, and a call dropped before it returns abandons the heartbeat.
    Like a write verb, it fails with `WriteConflict` when another writer's
    pending instant has a live heartbeat, and when the timeline, listed again
-   once its fencing files are stored, shows another pending write; it then
+   once its requested file is stored, shows another pending write; it then
    removes its fencing files. Unlike a verb, it rolls back no failed write,
    since the caller may start an instant before it recommits the ones it
    checkpointed: pending writes whose heartbeats were missing or expired at
