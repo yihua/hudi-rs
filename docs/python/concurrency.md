@@ -72,8 +72,7 @@ On a table of version 8 or later, a handle with this setting behaves as follows:
   A pending write whose heartbeat is missing, or older than 10 minutes by default, is rolled back as
   failed. That includes a write still running in a hudi-rs process that did not set `LAZY`, in Spark
   with its default settings or in hudi-rs before 0.8.0, since those keep no heartbeat.
-- Each write waits for a few more storage requests: on S3, one to store the heartbeat and one to
-  list the timeline again.
+- Each write waits for one more storage request, which stores the heartbeat.
 
 The setting also has an older key, `hoodie.cleaner.policy.failed.writes`, and the current key above
 wins when both are set. If the table stores one value and you pass another, opening it therefore

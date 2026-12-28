@@ -407,10 +407,6 @@ pub(crate) async fn fence_timeline_instant(
     requested_bytes: Vec<u8>,
     inflight_bytes: Vec<u8>,
 ) -> Result<()> {
-    let conflict = |error| match error {
-        CoreError::Storage(error @ StorageError::AlreadyExists(..)) => instant_conflict(error),
-        error => error,
-    };
     let (inflight, ()) = store_fencing_files(
         storage,
         timeline_dir,
@@ -421,8 +417,8 @@ pub(crate) async fn fence_timeline_instant(
         async {},
     )
     .await
-    .map_err(conflict)?;
-    inflight.map_err(conflict)
+    .map_err(fencing_conflict)?;
+    inflight.map_err(fencing_conflict)
 }
 
 /// Store the requested file, then the inflight file while `beside` runs.
@@ -576,10 +572,9 @@ impl WriteFence {
     /// stored; one that fails otherwise leaves them for the next write to roll
     /// back.
     ///
-    /// The heartbeat goes first, as in Java's `startCommit`, so a writer that
-    /// sees the pending instant also sees its heartbeat. The timeline is listed
-    /// only once the requested file is stored: of two writes that do so, one
-    /// sees the other.
+    /// The heartbeat goes first, as in Java's `startCommit`, and the timeline is
+    /// listed only once the requested file is stored; see
+    /// `docs/writer-design.md` §3.2.
     pub(crate) async fn fence(
         self,
         instant: &str,
@@ -801,10 +796,9 @@ impl WriteFence {
     /// Remove the fencing files a refused write stored. A failure leaves them,
     /// as a crash here would.
     ///
-    /// The metadata delta commit's are named by the instant time alone. When
-    /// the write cannot tell whether the requested one is its own, it is
-    /// removed only once no write has a file at `instant`: every writer stores
-    /// a file on the data timeline before that one and removes it after.
+    /// The metadata delta commit's are named by the instant time alone, so an
+    /// unproven one is removed only once no write has a file at `instant`:
+    /// every writer stores one on the data timeline first and removes it last.
     async fn unfence(&self, instant: &str, action: Action, claim: MetadataClaim) {
         let storage = self.storage.as_ref();
         let removed = async {
@@ -863,8 +857,8 @@ pub(crate) fn same_instant_time_conflict(instant: &str, error: &CoreError) -> Op
 /// Another writer [`WriteFence::find_other_writer`] found.
 struct OtherWriter {
     description: String,
-    /// Whether the timeline holds another instant at this write's instant
-    /// time, which then holds its heartbeat too.
+    /// Whether the write lost its instant time, to another instant that has it
+    /// or to a rollback, so the heartbeat may be another writer's.
     same_instant_time: bool,
 }
 
@@ -878,12 +872,15 @@ impl OtherWriter {
     }
 }
 
-fn instant_conflict(error: StorageError) -> CoreError {
+/// `error` of a fencing file's put, as a write conflict when the file exists.
+fn fencing_conflict(error: CoreError) -> CoreError {
     match error {
-        StorageError::AlreadyExists(path, _) => CoreError::instant_lost(format!(
-            "'{path}' already exists: another writer started the same instant or a failed write left it"
-        )),
-        error => error.into(),
+        CoreError::Storage(StorageError::AlreadyExists(path, _)) => {
+            CoreError::instant_lost(format!(
+                "'{path}' already exists: another writer started the same instant or a failed write left it"
+            ))
+        }
+        error => error,
     }
 }
 
@@ -1916,14 +1913,14 @@ mod tests {
     }
 
     #[test]
-    fn test_instant_conflict_keeps_other_storage_errors() {
-        let err = instant_conflict(StorageError::AlreadyExists("p".to_string(), "e".into()));
+    fn test_fencing_conflict_keeps_other_storage_errors() {
+        let err = fencing_conflict(StorageError::AlreadyExists("p".to_string(), "e".into()).into());
         assert!(
             matches!(&err, CoreError::WriteConflict { reason: WriteConflictReason::InstantLost, message }
                 if message.starts_with("'p' already exists")),
             "{err:?}"
         );
-        let err = instant_conflict(StorageError::InvalidPath("p".to_string()));
+        let err = fencing_conflict(StorageError::InvalidPath("p".to_string()).into());
         assert!(
             matches!(&err, CoreError::Storage(StorageError::InvalidPath(p)) if p == "p"),
             "{err:?}"

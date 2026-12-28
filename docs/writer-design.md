@@ -154,8 +154,8 @@ concurrent writers safe, since it spans one process and planning reads a
 snapshot taken before the request section.
 
 By default a table has one writer process, as in Java's `SINGLE_WRITER` mode
-under the `EAGER` failed-writes policy, and a write spends no request on
-finding another. On table version 8 and later:
+under the `EAGER` failed-writes policy, and a write waits for no request made only
+to find another. On table version 8 and later:
 
 - **Writes of one process.** A process knows the handles that have written a
   table, by its base path, and which instants each has open. A write verb that
@@ -190,9 +190,14 @@ finding another. On table version 8 and later:
   what it wrote to the metadata table, and a write verb deletes the data files
   it stored, since a rollback planned from the markers before a file was
   stored does not delete it; a staged commit leaves its files to the caller's
-  rollback. When no rollback targets it, a write verb then deletes its own
-  fencing files too. An instant another commit completed meanwhile is refused
-  as well; the metadata table is left as that commit wrote it. The check
+  rollback. A write verb whose fencing file is gone, or whose instant time
+  another action has, then deletes its own fencing files too: nothing else
+  would, and beside a completed commit they make a Java writer roll it back. It
+  keeps them when a data file could not be deleted, for the next write to roll
+  back, unless a commit completed at the instant time. When one did, and the
+  table has a metadata table or the action is the same, the refused write leaves
+  its data files and the metadata table, whose files at that instant time may be
+  that commit's. The check
   narrows the window rather than closing it: completion and rollback in
   different processes are not mutually excluded.
 - **Start guard.** A pending write that this process does not have open is
@@ -215,20 +220,26 @@ of the two commits:
   any action, fails with `WriteConflict` before it stores anything.
 - Every write lists the timeline again once its requested file is stored, beside
   its other fencing files, and fails with `WriteConflict` when any other file has
-  its instant time or its own requested file is gone. Of two writes that store a
-  file and then list, one sees the other. Both may fail.
+  its instant time. A write verb also fails when its own requested file is gone,
+  as after a rollback; `start_commit` leaves that to the commit. Of two writes
+  that store a file and then list, one sees the other. Both may fail.
 - No data file, marker or metadata table data is stored before that listing ends,
   so a refused write has only fencing files to delete. Those of the metadata
   delta commit are the same for both writes: it deletes them when it knows that
   it stored the requested one. When that put reported that the file exists, which
   a retried request can after its answer was lost, it deletes them only once a
   further listing shows no file at the instant time.
-- A fencing file whose put fails otherwise, or a listing that fails, deletes
-  nothing: the instant stays pending for the next write to roll back (§3.4).
+- When a fencing file's put fails otherwise, or the listing fails, a write verb
+  deletes nothing: the instant stays pending for the next write to roll back
+  (§3.4). `start_commit` deletes both its files, since it returns no instant.
 
 A writer that does not list after its requested file, such as a Java writer, a
 compaction or an older hudi-rs, is seen only if its first file is stored before
-the listing. After that the completion check finds it.
+the listing. After that only the completion check finds it. By then both may
+have written metadata table files, which have the same names, so whichever
+write is refused may remove or have replaced files of the other: rows of the
+other write can be missing from reads through the metadata table until it is
+rebuilt.
 
 A staged commit that finds a second action at its instant time is refused, and so
 is the rollback of its instant, since either would delete the other write's

@@ -8397,6 +8397,8 @@ async fn test_of_two_writes_at_one_instant_time_at_most_one_commits() {
                     WhileTheFirstWrites,
                     AfterTheFirst,
                 ] {
+                    // Staged rows are base files, which `stage` writes for a
+                    // copy-on-write table only.
                     let staged = first == Verb::Staged || second == Verb::Staged;
                     if table_type == TableTypeValue::MergeOnRead && staged {
                         continue;
@@ -8917,65 +8919,132 @@ async fn test_overlapping_writers_of_two_processes() {
     }
 }
 
-/// A write verb that finds at its completion that another write of another
-/// action completed at its instant time, as one of a writer that does not look
-/// for others can, is refused. It deletes its data files, which readers would
-/// count for the completed commit, and its fencing files, which would make a
-/// Java writer roll that commit back, and none of the other write's.
+/// A write verb that finds at its completion that another instant completed at
+/// its instant time, as one of a writer that does not look for others can, is
+/// refused and deletes its fencing files, which would make a Java writer roll
+/// that instant back, and none of the other's. It deletes its data files too,
+/// which readers would count for a commit, unless the metadata table's files at
+/// the instant time may be that commit's. A data file it cannot delete does not
+/// keep its fencing files there.
 #[tokio::test]
-async fn test_a_write_beside_a_completed_one_at_its_instant_time_removes_its_files() {
-    for verb in [Verb::Append, Verb::Upsert] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut table = create_table(dir.path(), false).await;
-        table
-            .append([batch("sf", &[("a", 1), ("b", 2)])])
-            .await
-            .unwrap();
-        let data_before = data_file_names(dir.path());
-        let timeline = dir.path().join(".hoodie/timeline");
-        let instant = Arc::new(std::sync::Mutex::new(String::new()));
-        let (seen, stored_at) = (instant.clone(), timeline.clone());
-        let store = BeforeRequestStore::before_put(
-            table.file_system_view.storage.object_store.clone(),
-            move |path| {
-                let Some((_, name)) = path.as_ref().split_once("/.hoodie/.temp/") else {
-                    return false;
-                };
-                *seen.lock().unwrap() = name.split('/').next().unwrap().to_string();
-                true
-            },
-            {
-                let instant = instant.clone();
-                async move {
-                    let instant = instant.lock().unwrap().clone();
-                    for name in [
-                        format!("{instant}.replacecommit.requested"),
-                        format!("{instant}.replacecommit.inflight"),
-                        format!("{instant}_{instant}.replacecommit"),
-                    ] {
-                        std::fs::write(stored_at.join(name), "").unwrap();
+async fn test_a_write_beside_a_completed_instant_at_its_time_removes_its_files() {
+    for (metadata, other, deletes_fail) in [
+        (false, "replacecommit", false),
+        (false, "replacecommit", true),
+        (true, "replacecommit", false),
+        (false, "rollback", false),
+        (true, "rollback", false),
+    ] {
+        for verb in [Verb::Append, Verb::Upsert] {
+            let ctx = format!(
+                "metadata table: {metadata}, {verb:?} beside a {other}, deletes fail: \
+                 {deletes_fail}"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = create_table(dir.path(), metadata).await;
+            table
+                .append([batch("sf", &[("a", 1), ("b", 2)])])
+                .await
+                .unwrap();
+            let data_before = data_file_names(dir.path());
+            let timeline = dir.path().join(".hoodie/timeline");
+            let instant = Arc::new(std::sync::Mutex::new(String::new()));
+            let (seen, stored_at) = (instant.clone(), timeline.clone());
+            if deletes_fail {
+                let inner = table.file_system_view.storage.object_store.clone();
+                let store = DeleteFails(inner, |path| path.ends_with(".parquet"));
+                set_store(&mut table, Arc::new(store));
+            }
+            let store = BeforeRequestStore::before_put(
+                table.file_system_view.storage.object_store.clone(),
+                move |path| {
+                    let Some((_, name)) = path.as_ref().split_once("/.hoodie/.temp/") else {
+                        return false;
+                    };
+                    *seen.lock().unwrap() = name.split('/').next().unwrap().to_string();
+                    true
+                },
+                {
+                    let instant = instant.clone();
+                    async move {
+                        let instant = instant.lock().unwrap().clone();
+                        for name in [
+                            format!("{instant}.{other}.requested"),
+                            format!("{instant}.{other}.inflight"),
+                            format!("{instant}_{instant}.{other}"),
+                        ] {
+                            std::fs::write(stored_at.join(name), "").unwrap();
+                        }
                     }
-                }
-                .boxed()
-            },
-        );
-        set_store(&mut table, store.clone());
-        let error = verb.run(&mut table, "x").await.unwrap_err();
-        assert!(!store.is_armed());
-        assert!(
-            is_conflict(
-                &error,
-                WriteConflictReason::InstantLost,
-                &["same instant time"]
-            ),
-            "{verb:?}: {error}"
-        );
-        let left = instant_files(&timeline, &instant.lock().unwrap());
-        assert_eq!(left.len(), 3, "{verb:?}: {left:?}");
-        assert!(
-            left.iter().all(|name| name.contains("replacecommit")),
-            "{verb:?}: {left:?}"
-        );
-        assert_eq!(data_file_names(dir.path()), data_before, "{verb:?}");
+                    .boxed()
+                },
+            );
+            set_store(&mut table, store.clone());
+            let error = verb.run(&mut table, "x").await.unwrap_err();
+            assert!(!store.is_armed(), "{ctx}");
+            assert!(
+                is_conflict(&error, WriteConflictReason::InstantLost, &["not committed"]),
+                "{ctx}: {error}"
+            );
+            let instant = instant.lock().unwrap().clone();
+            let left = instant_files(&timeline, &instant);
+            assert_eq!(left.len(), 3, "{ctx}: {left:?}");
+            assert!(
+                left.iter().all(|name| name.contains(other)),
+                "{ctx}: {left:?}"
+            );
+            let may_be_the_commits = metadata && other == "replacecommit";
+            let data_files = data_before.len() + usize::from(may_be_the_commits || deletes_fail);
+            assert_eq!(data_file_names(dir.path()).len(), data_files, "{ctx}");
+            assert_eq!(
+                metadata_writes(dir.path(), &instant).is_empty(),
+                !may_be_the_commits,
+                "{ctx}"
+            );
+        }
+    }
+}
+
+/// A write verb whose timeline listing after its requested file fails stores no
+/// data and leaves its instant pending; the next write rolls it back.
+#[tokio::test]
+async fn test_a_write_whose_listing_fails_as_it_fences_is_rolled_back() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static FENCES: AtomicBool = AtomicBool::new(false);
+    for metadata in [true, false] {
+        for verb in [Verb::Append, Verb::Upsert, Verb::Overwrite] {
+            let ctx = format!("metadata table: {metadata}, {verb:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = create_table(dir.path(), metadata).await;
+            table
+                .append([batch("sf", &[("a", 1), ("b", 2)])])
+                .await
+                .unwrap();
+            let data_before = data_file_names(dir.path());
+            let store = crate::storage::fault::GetFails(
+                table.file_system_view.storage.object_store.clone(),
+                |path| {
+                    FENCES.load(SeqCst)
+                        && path.ends_with(".hoodie/timeline")
+                        && !path.contains("/metadata/")
+                },
+            );
+            let store = BeforeRequestStore::before_put(
+                Arc::new(store),
+                |path| on_data_timeline(path) && path.as_ref().ends_with(".requested"),
+                async { FENCES.store(true, SeqCst) }.boxed(),
+            );
+            set_store(&mut table, store);
+            let error = verb.run(&mut table, "x").await.unwrap_err();
+            FENCES.store(false, SeqCst);
+            assert!(error.to_string().contains("list failed"), "{ctx}: {error}");
+            assert_eq!(data_file_names(dir.path()), data_before, "{ctx}");
+            drop(table);
+            let mut next = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            next.append([batch("la", &[("n", 5)])]).await.unwrap();
+            assert_eq!(rollback_plans(dir.path()), 1, "{ctx}");
+            let read = expected(&[("a", 1), ("b", 2), ("n", 5)]);
+            assert_eq!(rows(dir.path()).await, read, "{ctx}");
+        }
     }
 }

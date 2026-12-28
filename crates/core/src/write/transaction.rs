@@ -292,28 +292,26 @@ async fn fence_commit(
     operation: WriteOperationType,
     refuse_same_instant_time: bool,
 ) -> Result<()> {
-    let timeline = timeline_dir(table);
-    let mut fencing: Instant = format!("{instant}.{}.requested", action.as_ref()).parse()?;
-    let requested = fencing.relative_path_with_base(&timeline)?;
-    fencing.state = State::Inflight;
-    let inflight = fencing.relative_path_with_base(&timeline)?;
-    storage
-        .put_file_if_absent(&requested, requested_bytes)
-        .await?;
     // The commit reads the operation back from here, so a recommit after a
     // restart needs only the instant.
     let inflight_bytes = inflight_commit_metadata_bytes(operation.as_ref(), is_layout_two(table))?;
-    let (stored, listed) = futures::join!(
-        storage.put_file_if_absent(&inflight, inflight_bytes),
+    let (stored, listed) = super::store_fencing_files(
+        storage,
+        &timeline_dir(table),
+        instant,
+        action.clone(),
+        requested_bytes,
+        inflight_bytes,
         async {
             if refuse_same_instant_time {
                 timeline_files(table).await
             } else {
                 Ok(Vec::new())
             }
-        }
-    );
-    let error = match stored.map_err(CoreError::from).and(listed) {
+        },
+    )
+    .await?;
+    let error = match stored.and(listed) {
         Ok(files) => {
             let own = super::fencing_file_names(instant, action);
             let Some(other) = files
@@ -329,8 +327,8 @@ async fn fence_commit(
     };
     // A requested-only instant is not listed as pending, yet holds back
     // archival until a write verb rolls it back.
-    let _ = storage.delete_file(&inflight).await;
-    let _ = storage.delete_file(&requested).await;
+    let _ =
+        super::delete_fencing_files(storage, &timeline_dir(table), instant, action.clone()).await;
     Err(error)
 }
 
@@ -1401,21 +1399,14 @@ pub(crate) async fn ensure_committable(
 /// Checked under the table lock right before a data write stores its
 /// completed instant, for a write verb as for a staged commit: both its
 /// fencing files are on the timeline, no other action has its instant time,
-/// no pending rollback targets it, and its heartbeat has not expired. Another
-/// writer that judged the write failed may have rolled it back while it ran,
-/// or may do so now. On any of those refusals what it wrote to the metadata
-/// table is rolled back and `written_paths` are deleted, since a rollback
-/// planned from the markers before a file was stored does not delete it. A
-/// staged commit passes none and leaves its files to its caller's rollback.
+/// no pending rollback targets it, and its heartbeat has not expired.
 ///
-/// When no rollback is left to do so, as after another write completed at the
-/// instant time, a write verb then removes its own fencing files too, which
-/// would let a Java writer roll that write back. Everything is left as it is
-/// when the instant completed as this very action, or as any on a table with a
-/// metadata table, whose files at the instant time may be that commit's. Every
-/// refusal stops the instant's heartbeat, which guards nothing then. An action
-/// that is not a data write of the table, as a compaction completing as a
-/// `commit`, is not checked.
+/// A refusal stops the heartbeat, rolls back what the write stored in the
+/// metadata table and deletes `written_paths`, then, when no rollback is to
+/// follow, a write verb's fencing files; see `docs/writer-design.md` §3.2. A
+/// staged commit passes no paths and leaves its files to its caller's
+/// rollback. An action that is not a data write of the table, as a compaction
+/// completing as a `commit`, is not checked.
 pub(crate) async fn ensure_not_rolled_back(
     table: &Table,
     instant: &str,
@@ -1433,13 +1424,29 @@ pub(crate) async fn ensure_not_rolled_back(
         .map(|file| &file.name)
         .filter(|name| super::is_at_instant(name, instant))
         .collect();
-    let same_action = format!(".{}", action.as_ref());
-    let completed_prefix = format!("{instant}_");
-    if at_instant.iter().any(|name| {
-        name.starts_with(&completed_prefix)
-            && (table.is_metadata_table_enabled() || name.ends_with(&same_action))
-    }) {
+    let storage = table.file_system_view.storage.as_ref();
+    let unfence = async || {
+        let dir = timeline_dir(table);
+        if let Err(error) =
+            super::delete_fencing_files(storage, &dir, instant, action.clone()).await
+        {
+            log::warn!("removing the fencing files of refused instant {instant} failed: {error}");
+        }
+    };
+    let completed = at_instant.iter().find_map(|name| {
+        let (_, completed) = name
+            .strip_prefix(instant)?
+            .strip_prefix('_')?
+            .split_once('.')?;
+        matches!(completed, "commit" | "deltacommit" | "replacecommit").then_some(completed)
+    });
+    let is_own_action = completed == Some(action.as_ref());
+    // The metadata table's files at the instant time may be that commit's.
+    if is_own_action || (completed.is_some() && table.is_metadata_table_enabled()) {
         table.heartbeats.stop(instant).await;
+        if !is_own_action && !is_staged {
+            unfence().await;
+        }
         return Err(CoreError::instant_lost(format!(
             "instant {instant} was not committed because another commit completed it"
         )));
@@ -1469,15 +1476,15 @@ pub(crate) async fn ensure_not_rolled_back(
         return Ok(());
     };
     table.heartbeats.stop(instant).await;
-    let storage = table.file_system_view.storage.as_ref();
     let deleted = storage.delete_files(written_paths.to_vec()).await;
     if table.is_metadata_table_enabled() {
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
     }
     // A file that is still there needs the pending instant for a rollback to
-    // find it.
-    if unfences && !is_staged && deleted.is_ok() {
-        super::delete_fencing_files(storage, &timeline_dir(table), instant, action.clone()).await?;
+    // find it, unless a completed commit at the instant time keeps it from
+    // being pending.
+    if unfences && !is_staged && (deleted.is_ok() || completed.is_some()) {
+        unfence().await;
     }
     Err(CoreError::instant_lost(format!(
         "instant {instant} was not committed because {refusal}"

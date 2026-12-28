@@ -2785,15 +2785,10 @@ pub(crate) fn fences_metadata_commit_with_instant(table: &Table) -> bool {
 /// The first half of [`write_metadata_commit`]: the requested and inflight
 /// files of the MDT deltacommit for one data instant.
 pub(crate) async fn fence_metadata_commit(storage: &Storage, instant: &str) -> Result<()> {
-    crate::write::fence_timeline_instant(
-        storage,
-        &format!("{METADATA_BASE}/.hoodie/timeline"),
-        instant,
-        Action::DeltaCommit,
-        Vec::new(),
-        crate::write::inflight_commit_metadata_bytes("UPSERT", true)?,
-    )
-    .await
+    store_metadata_fencing_files(storage, instant)
+        .await
+        .and_then(|inflight| inflight)
+        .map_err(crate::write::fencing_conflict)
 }
 
 /// [`fence_metadata_commit`], telling the two files apart: the outer error is
