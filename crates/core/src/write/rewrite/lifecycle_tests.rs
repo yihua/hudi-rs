@@ -2151,7 +2151,8 @@ async fn test_single_writer_heartbeat_with_one_tolerable_miss_outlasts_its_inter
 /// (an empty `.hoodie/.heartbeat/<instant>` object, as `HoodieHeartbeatClient`
 /// stores it): the next write refuses while the heartbeat is live, and rolls
 /// the instant back and deletes the heartbeat once it is older than the
-/// interval times the tolerable misses.
+/// interval times the tolerable misses. The refusal names the rollback that
+/// ends the wait.
 #[tokio::test]
 async fn test_single_writer_heartbeat_age_decides_rollback() {
     let minute = std::time::Duration::from_secs(60);
@@ -2201,12 +2202,18 @@ async fn test_single_writer_heartbeat_age_decides_rollback() {
         } else {
             let error = result.unwrap_err();
             assert!(
-                matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains(&pending)),
+                matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message }
+                    if message.contains(&format!("call rollback(\"{pending}\") on the table"))),
                 "{options:?} {age:?}: {error}"
             );
             assert!(still_pending, "{options:?} {age:?}");
             assert!(listing.completed.iter().all(|(_, a)| a != "rollback"));
             assert_eq!(heartbeat_files(dir.path()), vec![pending.clone()]);
+
+            // Its writer has stopped, so the call the error names lets writes go on.
+            assert!(next.rollback(&pending).await.unwrap());
+            next.append([batch(&[("c", "sf", 3, 0)])]).await.unwrap();
+            assert_eq!(rows(&next).await, 2);
         }
     }
 }

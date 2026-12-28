@@ -313,12 +313,15 @@ async fn ensure_no_live_heartbeat(
         )));
     }
     Err(CoreError::instant_lost(format!(
-        "{} {} is pending and its heartbeat is live, last stored {} ms ago (it expires \
-         after {} ms): another writer is writing to the table",
-        instant.action,
-        instant.timestamp,
+        "{action} {timestamp} is pending and its heartbeat is live, last stored {} ms ago (it \
+         expires after {} ms): another writer is writing to the table. If that writer has \
+         stopped, for example because its process was killed, call rollback(\"{timestamp}\") on \
+         the table and write again. Do not call it while that writer may still run: it deletes \
+         that write's files",
         age.as_millis(),
-        expiry.as_millis()
+        expiry.as_millis(),
+        action = instant.action,
+        timestamp = instant.timestamp,
     )))
 }
 
