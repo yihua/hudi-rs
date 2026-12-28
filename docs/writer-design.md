@@ -174,7 +174,8 @@ snapshot taken before the request section; a second writer is refused instead:
   (a compaction completing on a merge-on-read table aside), removing its own
   fencing files. An instant of another action at the write's own instant time is
   another write's. Of two writes that overlap, at least one sees the other this
-  way; both may fail.
+  way; both may fail. A writer that makes no such check (Java, older hudi-rs, a
+  compaction) and stores its requested file after the listing is not seen.
 - **Same instant time.** Two processes can mint the same instant time, and
   the heartbeat is named by the instant time alone. A write that loses a
   fencing file to another write of the same instant time (the requested file
@@ -183,13 +184,16 @@ snapshot taken before the request section; a second writer is refused instead:
   refreshing the heartbeat without deleting it, and removes only the fencing
   files it stored.
 - **Lost answers.** A put that lands but loses its answer is retried by the
-  client and then reports that the file exists. For the metadata table's
-  inflight file that is success, since the write stored the requested file
-  before it. For the metadata table's requested file the write cannot tell its
-  own from another's, so it fails and removes the file only once no write has a
-  file at its instant time. For the data timeline's requested file it fails and
-  leaves the file and the heartbeat, so the next write is refused until the
-  heartbeat expires.
+  client and then reports that the file exists. For the data timeline's
+  requested file the write fails and leaves the file and the heartbeat, so the
+  next write is refused until the heartbeat expires; for its inflight file the
+  write fails and removes both. A write verb that stores the metadata table's
+  fencing files with its instant takes a repeated inflight file as success,
+  since it stored the requested file before it. It cannot tell its own
+  requested file there from another's, so it fails and removes that file only
+  once no write has a file at its instant time. Where the metadata commit is
+  fenced later, an append fails and leaves its files to the next rollback, and
+  a staged commit fails and can be committed again.
 - **Own expiry.** A write whose own heartbeat has not been stored within the
   expiry fails before the complete section, since another writer may be
   rolling it back.

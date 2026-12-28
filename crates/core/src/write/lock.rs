@@ -35,7 +35,7 @@
 //! writer is refused rather than resolved: each data write on table version 8
 //! and later keeps a heartbeat, the eager rollback at write start does not
 //! roll back an instant whose heartbeat is live, and each such write checks
-//! the timeline again once its own fencing files are stored (see
+//! the timeline again once its own requested file is stored (see
 //! [`crate::write::WriteFence`]). Compactions, of the table or of its metadata
 //! table, take part in neither.
 

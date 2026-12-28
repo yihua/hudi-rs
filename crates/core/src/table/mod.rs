@@ -3458,8 +3458,8 @@ impl Table {
     ///
     /// Like a write verb, it fails with [`CoreError::WriteConflict`] when
     /// another writer's pending instant has a live heartbeat, and when it
-    /// finds another pending write once the instant's fencing files are
-    /// stored, which it then removes. Unlike a verb, it rolls back no failed
+    /// finds another pending write once the instant's requested file is
+    /// stored; it then removes the instant's fencing files. Unlike a verb, it rolls back no failed
     /// write, so a caller can start an instant before it recommits those it
     /// checkpointed: a pending write whose heartbeat is missing or expired,
     /// and the other open instants of this handle, do not count.

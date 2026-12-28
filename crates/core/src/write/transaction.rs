@@ -182,7 +182,7 @@ fn ensure_indexes_from_base_files_only(table: &Table, commits: &str) -> Result<(
 /// Another writer is refused with the write verbs' start guard and
 /// post-fence check: a pending write with a live heartbeat fails the start,
 /// and so does another pending write found when the timeline is listed again
-/// once the fencing files are stored, which are then removed. Unlike a verb,
+/// once the requested file is stored; the fencing files are then removed. Unlike a verb,
 /// the start rolls no failed write back, since a caller may start an instant
 /// before it recommits the ones it checkpointed: pending writes whose
 /// heartbeats were missing or expired at the start, and the other open
@@ -291,7 +291,7 @@ impl Drop for AbandonOnDrop<'_> {
 
 /// Store the requested file of the staged commit `instant` of `action`, then its
 /// inflight file, listing the timeline beside it. The outer error is that of
-/// the files, neither of which is then left.
+/// the files, which a failed inflight put removes again.
 async fn fence_commit(
     table: &Table,
     storage: &Storage,
