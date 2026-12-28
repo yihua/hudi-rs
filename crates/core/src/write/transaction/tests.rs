@@ -2111,6 +2111,215 @@ async fn test_staged_commit_keeps_the_files_of_a_table_service_at_its_instant_ti
     }
 }
 
+/// Another writer's action and its metadata table commit appear at the instant
+/// time of a write before its last check: the write is refused and leaves the
+/// metadata table's files, also when they replaced its own.
+#[tokio::test]
+async fn test_refused_write_keeps_the_metadata_commit_of_a_pending_action() {
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
+    for (is_staged, replaces) in cases {
+        let ctx = format!("staged: {is_staged}, replaces: {replaces}");
+        let dir = tempfile::tempdir().unwrap();
+        // The heartbeat, too, may be the other write's.
+        let mut table = if replaces {
+            detecting_table(dir.path(), true).await
+        } else {
+            create_table(dir.path(), true).await
+        };
+        commit_base(&mut table).await;
+        let staged = if is_staged {
+            let instant = table
+                .start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap();
+            let status = stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await;
+            Some((instant, status))
+        } else {
+            None
+        };
+        let timeline = dir.path().join(".hoodie/timeline");
+        let metadata_timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+        let completed_in = |timeline: &Path| -> Vec<String> {
+            std::fs::read_dir(timeline)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains('_') && name.ends_with(".deltacommit"))
+                .collect()
+        };
+        let before = completed_in(&metadata_timeline);
+        let own = {
+            let metadata_timeline = metadata_timeline.clone();
+            move || {
+                completed_in(&metadata_timeline)
+                    .into_iter()
+                    .find(|name| !before.contains(name))
+            }
+        };
+        let completed_own = own.clone();
+        let (at, at_metadata) = (timeline.clone(), metadata_timeline.clone());
+        // The first timeline listing after the write's own metadata commit.
+        let store = BeforeRequestStore::before_list(
+            table.file_system_view.storage.object_store.clone(),
+            move |path: &object_store::path::Path| {
+                on_data_timeline(path) && completed_own().is_some()
+            },
+            async move {
+                let own = own().unwrap();
+                let instant = own.split('_').next().unwrap();
+                for state in ["requested", "inflight"] {
+                    std::fs::write(at.join(format!("{instant}.replacecommit.{state}")), "")
+                        .unwrap();
+                }
+                if replaces {
+                    std::fs::remove_file(at_metadata.join(&own)).unwrap();
+                }
+                let theirs = at_metadata.join(format!("{instant}_99990101000000000.deltacommit"));
+                std::fs::write(theirs, "").unwrap();
+            }
+            .boxed(),
+        );
+        set_store(&mut table, store.clone());
+        let error = match &staged {
+            Some((instant, status)) => table
+                .commit(
+                    instant,
+                    vec![status.clone()],
+                    &schema(),
+                    &CommitOptions::default(),
+                )
+                .await
+                .unwrap_err(),
+            None => table.append([batch("sf", &[("s", 1)])]).await.unwrap_err(),
+        };
+        assert!(!store.is_armed(), "{ctx}");
+        assert!(
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &["another write has the same instant time"]
+            ),
+            "{ctx}: {error}"
+        );
+        let theirs = completed_in(&metadata_timeline)
+            .into_iter()
+            .find(|name| name.ends_with("_99990101000000000.deltacommit"))
+            .unwrap_or_else(|| panic!("{ctx}: the other write's metadata commit is gone"));
+        let instant = theirs.split('_').next().unwrap();
+        // A staged commit keeps its fencing files for the rollback of its instant.
+        let left = instant_files(&timeline, instant).len();
+        assert_eq!(left, if is_staged { 4 } else { 2 }, "{ctx}");
+        assert_eq!(
+            heartbeat_files(dir.path()).len(),
+            usize::from(replaces),
+            "{ctx}"
+        );
+    }
+}
+
+/// The same for a staged commit refused under the lock, here because another
+/// writer rolled its instant back.
+#[tokio::test]
+async fn test_staged_commit_keeps_the_metadata_commit_of_a_pending_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    commit_base(&mut table).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await;
+    let timeline = dir.path().join(".hoodie/timeline");
+    let theirs = dir.path().join(format!(
+        ".hoodie/metadata/.hoodie/timeline/{instant}_{instant}.deltacommit"
+    ));
+    let (at, stored) = (instant.clone(), theirs.clone());
+    let arrives = async move {
+        std::fs::remove_file(timeline.join(format!("{at}.inflight"))).unwrap();
+        for state in ["requested", "inflight"] {
+            std::fs::write(timeline.join(format!("{at}.clean.{state}")), "").unwrap();
+        }
+        std::fs::write(stored, "").unwrap();
+    }
+    .boxed();
+    // The first timeline listing after that of the markers, under the lock.
+    let marker_dir = format!(".hoodie/.temp/{instant}");
+    let markers_listed = std::sync::atomic::AtomicBool::new(false);
+    let store = BeforeRequestStore::before_list(
+        table.file_system_view.storage.object_store.clone(),
+        move |path: &object_store::path::Path| {
+            if path.as_ref().ends_with(&marker_dir) {
+                markers_listed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            on_data_timeline(path) && markers_listed.load(std::sync::atomic::Ordering::SeqCst)
+        },
+        arrives,
+    );
+    set_store(&mut table, store.clone());
+    table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap_err();
+    assert!(!store.is_armed());
+    assert!(theirs.exists());
+}
+
+/// A compaction of a merge-on-read table completes as a `commit`: a staged
+/// deltacommit at its instant time leaves the metadata table's files there, which
+/// are the compaction's.
+#[tokio::test]
+async fn test_staged_commit_beside_a_completed_compaction_keeps_its_metadata_commit() {
+    for started_here in [true, false] {
+        let ctx = format!("the handle started the instant: {started_here}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_mor_table(dir.path(), true, true).await;
+        commit_file(&mut table, "sf", "group-0", &[("a", 1)]).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await;
+        if !started_here {
+            table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        }
+        let timeline = dir.path().join(".hoodie/timeline");
+        let metadata_commit = dir.path().join(format!(
+            ".hoodie/metadata/.hoodie/timeline/{instant}_{instant}.deltacommit"
+        ));
+        let (at, stored) = (instant.clone(), metadata_commit.clone());
+        let completes = async move {
+            for name in [
+                format!("{at}.compaction.requested"),
+                format!("{at}.compaction.inflight"),
+                format!("{at}_{at}.commit"),
+            ] {
+                std::fs::write(timeline.join(name), "").unwrap();
+            }
+            std::fs::write(stored, "").unwrap();
+        }
+        .boxed();
+        // The first timeline listing after that of the markers, under the lock.
+        let marker_dir = format!(".hoodie/.temp/{instant}");
+        let markers_listed = std::sync::atomic::AtomicBool::new(false);
+        let store = BeforeRequestStore::before_list(
+            table.file_system_view.storage.object_store.clone(),
+            move |path: &object_store::path::Path| {
+                if path.as_ref().ends_with(&marker_dir) {
+                    markers_listed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                on_data_timeline(path) && markers_listed.load(std::sync::atomic::Ordering::SeqCst)
+            },
+            completes,
+        );
+        set_store(&mut table, store.clone());
+        table
+            .recommit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap_err();
+        assert!(!store.is_armed(), "{ctx}");
+        assert!(metadata_commit.exists(), "{ctx}");
+    }
+}
+
 /// A staged commit refused beside a completed commit stops its heartbeat and
 /// deletes it: the other write has ended, so the file is not that write's.
 #[tokio::test]
