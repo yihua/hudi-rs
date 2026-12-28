@@ -6011,19 +6011,24 @@ async fn test_start_commit_beside_a_clone_completing_an_instant() {
                 .count()
                 == 2
     };
+    let committing = Arc::new(std::sync::Mutex::new(None));
+    let slot = committing.clone();
     let store = BeforeRequestStore::before_list(
         table.file_system_view.storage.object_store.clone(),
         fenced,
         Box::pin(async move {
-            clone
-                .commit(
-                    &committed,
-                    vec![status],
-                    &schema(),
-                    &CommitOptions::default(),
-                )
-                .await
-                .unwrap();
+            // It waits for the table lock, which the start holds as it lists.
+            let commit = tokio::spawn(async move {
+                clone
+                    .commit(
+                        &committed,
+                        vec![status],
+                        &schema(),
+                        &CommitOptions::default(),
+                    )
+                    .await
+            });
+            *slot.lock().unwrap() = Some(commit);
         }),
     );
     set_store(&mut table, store.clone());
@@ -6032,6 +6037,8 @@ async fn test_start_commit_beside_a_clone_completing_an_instant() {
         .await
         .unwrap();
     assert!(!store.is_armed());
+    let commit = committing.lock().unwrap().take().unwrap();
+    commit.await.unwrap().unwrap();
     assert_eq!(completed_files(dir.path(), &first).len(), 1);
     assert_eq!(table.pending_commits().await.unwrap(), [second.as_str()]);
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
@@ -7670,6 +7677,19 @@ async fn test_a_failed_fencing_put_stops_no_later_write() {
                     };
                     let uri = dir.path().to_str().unwrap();
                     let mut next = Table::new_with_options(uri, options).await.unwrap();
+                    if matches!(fault, PutFault::LandedThenAlreadyExists)
+                        && !on_metadata
+                        && state == ".requested"
+                    {
+                        // The heartbeat may be another writer's, so it is left to
+                        // expire, and holds the next write back until then.
+                        let error = next.append([batch("la", &[("n", 5)])]).await.unwrap_err();
+                        assert!(
+                            error.to_string().contains("heartbeat is live"),
+                            "{ctx}: {error}"
+                        );
+                        std::fs::remove_dir_all(dir.path().join(".hoodie/.heartbeat")).unwrap();
+                    }
                     for index in 0..8 {
                         let id = format!("n{index}");
                         next.append([batch("la", &[(&id, 5)])]).await.unwrap();

@@ -379,7 +379,7 @@ async fn test_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 10, "{report}");
+    assert_eq!(serial_round_trips(&requests), 11, "{report}");
     // Each shard holds a base file and two or three logs. With a lookup
     // concurrency of one per core, every shard reads all its logs at once.
     assert_eq!(record_index_shard_round_trips(&requests), 2, "{report}");
@@ -413,7 +413,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 12, "{report}");
+    assert_eq!(serial_round_trips(&requests), 13, "{report}");
 }
 
 #[tokio::test]
@@ -447,7 +447,7 @@ async fn test_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 13, "{report}");
+    assert_eq!(serial_round_trips(&requests), 14, "{report}");
 }
 
 #[tokio::test]
@@ -481,7 +481,7 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 13, "{report}");
+    assert_eq!(serial_round_trips(&requests), 14, "{report}");
 }
 
 /// A delete of no keys returns before it touches storage: it neither rolls
@@ -1106,7 +1106,7 @@ async fn test_partitioned_append_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 17, "{report}");
+    assert_eq!(serial_round_trips(&requests), 18, "{report}");
 }
 
 async fn partitioned_upsert(table: &mut Table) {
@@ -1174,7 +1174,7 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 18, "{report}");
+    assert_eq!(serial_round_trips(&requests), 19, "{report}");
 }
 
 /// The copy-on-write counterpart of
@@ -1222,7 +1222,7 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 16, "{report}");
+    assert_eq!(serial_round_trips(&requests), 17, "{report}");
 }
 
 /// The requests of a staged commit of `files` files, spread over

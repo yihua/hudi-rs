@@ -1318,19 +1318,6 @@ pub(crate) async fn ensure_committable(
     checked
 }
 
-/// The timeline as [`ensure_not_rolled_back`] checks it, or `None` for an action
-/// that is not a data write of the table, as a compaction completing as a
-/// `commit`, which it does not check.
-pub(crate) async fn list_for_last_check(
-    table: &Table,
-    action: &Action,
-) -> Result<Option<Vec<FileMetadata>>> {
-    if !is_staged_action(table, action.as_ref()) {
-        return Ok(None);
-    }
-    timeline_files(table).await.map(Some)
-}
-
 /// Checked under the table lock right before a data write stores its
 /// completed instant, for a write verb as for a staged commit: the instant is
 /// still inflight, no pending rollback targets it, and its heartbeat has not
@@ -1341,18 +1328,18 @@ pub(crate) async fn list_for_last_check(
 /// stored does not delete it. A staged commit passes none and leaves its
 /// files to its caller's rollback. An instant another commit completed
 /// meanwhile is refused with its metadata table writes left as they are.
-/// Every refusal stops the instant's heartbeat, which guards nothing then.
-/// `listed` is what [`list_for_last_check`] returned.
+/// Every refusal stops the instant's heartbeat, which guards nothing then. An action that is not a data write of the table, as a compaction
+/// completing as a `commit`, is not checked.
 pub(crate) async fn ensure_not_rolled_back(
     table: &Table,
     instant: &str,
     action: &Action,
     written_paths: &[String],
-    listed: Result<Option<Vec<FileMetadata>>>,
 ) -> Result<()> {
-    let Some(files) = listed? else {
+    if !is_staged_action(table, action.as_ref()) {
         return Ok(());
-    };
+    }
+    let files = timeline_files(table).await?;
     let refusal = match commit_state(table, &files, instant) {
         CommitState::Completed(_) => {
             table.heartbeats.stop(instant).await;

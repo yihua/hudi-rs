@@ -1529,33 +1529,25 @@ pub(crate) async fn complete_updated_write(
     let commit_bytes_for_put = commit_bytes.clone();
     let completion_task = tokio::spawn(async move {
         let result = async {
-            // The listing the last check below reads is taken beside the metadata
-            // commit, which nothing in that check depends on.
-            let metadata_commit = async {
-                if fences_metadata_commit || fenced_with_instant {
-                    metadata::complete_metadata_commit(
-                        task_storage.as_ref(),
-                        &instant_owned,
-                        mdt_stats,
-                        &timezone,
-                    )
-                    .await
-                } else if task_table.is_metadata_table_enabled() {
-                    metadata::write_metadata_commit(
-                        task_storage.as_ref(),
-                        &instant_owned,
-                        mdt_stats,
-                        &timezone,
-                    )
-                    .await
-                } else {
-                    Ok(())
-                }
+            let metadata_commit = if fences_metadata_commit || fenced_with_instant {
+                metadata::complete_metadata_commit(
+                    task_storage.as_ref(),
+                    &instant_owned,
+                    mdt_stats,
+                    &timezone,
+                )
+                .await
+            } else if task_table.is_metadata_table_enabled() {
+                metadata::write_metadata_commit(
+                    task_storage.as_ref(),
+                    &instant_owned,
+                    mdt_stats,
+                    &timezone,
+                )
+                .await
+            } else {
+                Ok(())
             };
-            let (metadata_commit, listed) = futures::join!(
-                metadata_commit,
-                transaction::list_for_last_check(&task_table, &action)
-            );
             if let Err(error) = metadata_commit {
                 for path in &written_paths_owned {
                     let _ = task_storage.delete_file(path).await;
@@ -1572,7 +1564,6 @@ pub(crate) async fn complete_updated_write(
                 &instant_owned,
                 &action,
                 &written_paths_owned,
-                listed,
             )
             .await?;
             let completed =

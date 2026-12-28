@@ -167,12 +167,14 @@ snapshot taken before the request section; a second writer is refused instead:
 - **Start guard.** Eager rollback (§3.4) does not roll back a pending write
   whose heartbeat is live; the write that found it fails with
   `CoreError::WriteConflict`.
-- **Post-fence check.** Once its fencing files are stored, a write lists the
-  timeline again and fails with `WriteConflict` when it shows another pending
-  write, or a completed write the plan did not see (a compaction completing on
-  a merge-on-read table aside), removing its own fencing files. An instant of
-  another action at the write's own instant time is another write's. Of two
-  writes that overlap, at least one sees the other this way; both may fail.
+- **Post-fence check.** A write lists the timeline again once its requested
+  file is stored, while it stores its other fencing files, and stores no marker
+  or data file before that listing ends. It fails with `WriteConflict` when the
+  listing shows another pending write, or a completed write the plan did not see
+  (a compaction completing on a merge-on-read table aside), removing its own
+  fencing files. An instant of another action at the write's own instant time is
+  another write's. Of two writes that overlap, at least one sees the other this
+  way; both may fail.
 - **Same instant time.** Two processes can mint the same instant time, and
   the heartbeat is named by the instant time alone. A write that loses a
   fencing file to another write of the same instant time (the requested file
@@ -180,6 +182,14 @@ snapshot taken before the request section; a second writer is refused instead:
   post-fence check refuses for one, fails with `WriteConflict`, stops
   refreshing the heartbeat without deleting it, and removes only the fencing
   files it stored.
+- **Lost answers.** A put that lands but loses its answer is retried by the
+  client and then reports that the file exists. For the metadata table's
+  inflight file that is success, since the write stored the requested file
+  before it. For the metadata table's requested file the write cannot tell its
+  own from another's, so it fails and removes the file only once no write has a
+  file at its instant time. For the data timeline's requested file it fails and
+  leaves the file and the heartbeat, so the next write is refused until the
+  heartbeat expires.
 - **Own expiry.** A write whose own heartbeat has not been stored within the
   expiry fails before the complete section, since another writer may be
   rolling it back.
