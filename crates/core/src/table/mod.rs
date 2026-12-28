@@ -1344,11 +1344,11 @@ impl Table {
     /// the pending clean.
     ///
     /// The clean is stored as Java stores it, so Spark can finish it and reads its
-    /// result. While it is the latest clean, or stopped halfway, a read as of a
-    /// commit before the earliest one it retained is refused. `KEEP_LATEST_FILE_VERSIONS` records no
-    /// such commit, also when an earlier clean did, and a read as of an older commit
-    /// that is still on the timeline can then miss rows.
-    /// Partition directories stay, also those left without a file.
+    /// result. While it is the latest clean, or stopped halfway, a read as of a commit
+    /// before the earliest one it retained is refused. `KEEP_LATEST_FILE_VERSIONS`
+    /// records no such commit, also when an earlier clean did, and a read as of an older
+    /// commit that is still on the timeline can then miss rows. Partition directories
+    /// stay, also those left without a file.
     ///
     /// The paths in a pending clean are matched to this table by bucket and path,
     /// whatever their scheme or storage account, and the files are deleted from

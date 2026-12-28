@@ -592,10 +592,11 @@ plan. A plan of an older version, or one that deletes partition directories or b
 source files, is refused. Java deletes whatever the plan names. Here nothing is deleted
 unless each file still on storage is proven unneeded: listed directly from its partition,
 it is in an earlier slice than the latest of its file group, or its file group was
-replaced, and neither a savepoint nor a pending compaction or clustering plan names it. The check never relies on the timeline or the
-metadata table alone, because a rollback, archived by now, can have made an older slice
-the latest one since the clean was planned. Partition discovery has no part in it either,
-as it passes over a partition named like one of Hudi's own directories.
+replaced, and neither a savepoint nor a pending compaction or clustering plan names it.
+The check never relies on the timeline or the metadata table alone, because a rollback,
+archived by now, can have made an older slice the latest one since the clean was planned.
+Partition discovery has no part in it either, as it passes over a partition named like one
+of Hudi's own directories.
 
 A metadata delta commit at `T` that completed in an earlier run is kept, since the plan
 never changes; what a crash left of one is deleted first. If the metadata table has an

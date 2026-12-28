@@ -66,8 +66,6 @@ pub(crate) struct CleanerPlan {
     partitions_to_be_deleted: Option<Vec<String>>,
     #[serde(default)]
     earliest_instant_to_retain: Option<ActionInstant>,
-    /// Requested time of the latest completed commit the plan was made from. A
-    /// later clean counts the commits since.
     #[serde(default)]
     last_completed_commit_timestamp: String,
     #[serde(default)]
@@ -342,7 +340,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The one record of an Avro container, by its writer's schema.
     fn record(bytes: &[u8]) -> (Schema, apache_avro::types::Value) {
         let mut reader = apache_avro::Reader::new(bytes).unwrap();
         let schema = reader.writer_schema().clone();
@@ -352,8 +349,6 @@ pub(crate) mod tests {
     const JAVA_PLAN: &[u8] = include_bytes!("../../tests/data/clean/java_1_2_1.clean.requested");
     const JAVA_CLEAN: &[u8] = include_bytes!("../../tests/data/clean/java_1_2_1.clean");
 
-    /// The plan and metadata of one clean Spark 3.5 with Hudi 1.2.1 ran, built
-    /// here from the same input: the same schema and the same values.
     #[test]
     fn test_plan_and_metadata_match_a_java_clean() {
         let java = CleanerPlan::from_avro_bytes(JAVA_PLAN).unwrap();

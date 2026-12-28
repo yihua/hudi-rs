@@ -222,9 +222,9 @@ print(trips.clean())
   new handle after another one cleaned. As for every write, no other process may write to the
   table meanwhile.
 - [Time travel](time-travel.md#limits) to a commit before the `earliest_commit_to_retain` of
-  the latest clean, or of one that stopped halfway, fails. `KEEP_LATEST_FILE_VERSIONS` records no such commit, and a read as of
-  an older commit can then miss rows. A longer retention does not bring back files that an
-  earlier clean deleted.
+  the latest clean, or of one that stopped halfway, fails. `KEEP_LATEST_FILE_VERSIONS` records
+  no such commit, and a read as of an older commit can then miss rows. A longer retention does
+  not bring back files that an earlier clean deleted.
 - An incremental read with an `end_timestamp` before the latest commit **can miss rows without
   an error** once a clean has deleted files of its window. Retain enough commits for the
   oldest window you still read.
@@ -233,8 +233,8 @@ print(trips.clean())
 ## Savepoints
 
 A savepoint pins the files of one completed commit, so that `clean()` and Spark's cleaner keep
-them and Spark's `CALL rollback_to_savepoint` can restore the table to that commit. Table versions 8
-and 9 take savepoints.
+them and Spark's `CALL rollback_to_savepoint` can restore the table to that commit. Table
+versions 8 and 9 take savepoints.
 
 ```python
 savepoint = table.create_savepoint(user="etl", comments="before backfill")  # latest commit

@@ -1603,17 +1603,12 @@ fn indexed_columns_for_write(
     ))
 }
 
-/// What a clean writes to the metadata table, worked out before it deletes a
-/// file: a setting this writer refuses must not surface once the files are gone.
 pub(crate) struct CleanedFilesRecord {
     codec: CompressionCodec,
-    /// The version of the `column_stats` records and an empty range per indexed
-    /// column, when the table has that partition.
     column_stats: Option<(StatsIndexVersion, Vec<ColumnRangeStats>)>,
 }
 
 impl CleanedFilesRecord {
-    /// `None` when `table` has no metadata table.
     pub async fn prepare(table: &Table) -> Result<Option<Self>> {
         if !table.is_metadata_table_enabled() {
             return Ok(None);
@@ -1646,9 +1641,6 @@ impl CleanedFilesRecord {
         }))
     }
 
-    /// Refuse to finish the clean at `instant` when the metadata table has an
-    /// instant of another action at that time, which cleaning up after an earlier
-    /// run would delete. Engines mint each time once, so none is expected.
     pub async fn ensure_no_other_action(&self, table: &Table, instant: &str) -> Result<()> {
         let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
         let storage = table.file_system_view.storage.as_ref();
@@ -1669,13 +1661,6 @@ impl CleanedFilesRecord {
         }
     }
 
-    /// Record that the clean at `instant` deleted `files`, each a partition path
-    /// and a name (Java `HoodieTableMetadataUtil.convertMetadataToRecords`).
-    /// `partition_stats` and the record index keep nothing of a cleaned file.
-    ///
-    /// `resumed` is set when an earlier run of this clean may have come this far.
-    /// A clean that is recorded in full stays so, as its plan never changes, and
-    /// what a crash left of one is deleted first.
     pub async fn write(
         &self,
         table: &Table,

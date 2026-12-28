@@ -78,15 +78,10 @@ const UNSUPPORTED_OPTIONS: [(&str, &str, &str); 4] = [
     ),
 ];
 
-/// How much history a clean keeps (Java `HoodieCleaningPolicy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CleanPolicy {
-    /// `KEEP_LATEST_COMMITS`: what a read as of any of the last N commits needs.
     Commits(usize),
-    /// `KEEP_LATEST_BY_HOURS`: what a read as of any commit of the last N hours
-    /// needs.
     Hours(usize),
-    /// `KEEP_LATEST_FILE_VERSIONS`: the last N slices of every file group.
     FileVersions(usize),
 }
 
@@ -193,25 +188,15 @@ pub struct CleanPlan {
     pub files_kept_by_savepoints: BTreeMap<String, Vec<String>>,
 }
 
-/// Partition path and file id.
 pub(crate) type FileGroupKey = (String, String);
 
-/// What a clean keeps whatever its policy says.
 #[derive(Debug, Default)]
 pub(crate) struct Protected {
-    /// Names of the files completed savepoints list.
     pub savepointed: HashSet<String>,
-    /// For a file group a pending compaction, log compaction or clustering plan
-    /// reads, the instant of the slice it reads. That slice and later ones stay.
     pub planned_from: HashMap<FileGroupKey, String>,
-    /// File groups whose slices are not known for sure, kept whole. A log file
-    /// may belong to a later slice than the one it is listed in, and a stray file
-    /// may be taken for the latest slice.
     pub undecided: HashSet<FileGroupKey>,
 }
 
-/// The slices of one file group a clean deletes, and those it would delete but
-/// for a savepoint.
 #[derive(Debug, Default)]
 pub(crate) struct SlicesToClean<'a> {
     pub delete: Vec<&'a FileSlice>,
@@ -838,7 +823,6 @@ fn is_data_file_name(name: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// An action that was requested and has not completed.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PendingInstant {
     timestamp: String,
@@ -1081,7 +1065,6 @@ mod tests {
         format!(".{FILE_ID}_{}.log.1_0-51-115", time(n))
     }
 
-    /// A file group in partition `p` with a base file per instant.
     fn group(instants: &[u32]) -> FileGroup {
         let mut group = FileGroup::new(FILE_ID.to_string(), "p".to_string());
         for n in instants {
@@ -1178,7 +1161,6 @@ mod tests {
         assert!(policy(&[("hoodie.clean.policy", "KEEP_ALL")]).is_err());
     }
 
-    /// Java `HoodieCleanConfig.CLEANER_POLICY`'s infer function.
     #[test]
     fn test_policy_inferred_from_the_retention_set() {
         let policy = |options: &[(&str, &str)]| {
@@ -1365,8 +1347,6 @@ mod tests {
         assert_eq!(earliest(CleanPolicy::FileVersions(1), &[], 0), None);
     }
 
-    /// The cutoff is in the zone the timeline's instants are in; a retention
-    /// longer than the epoch retains everything.
     #[test]
     fn test_hours_cutoff() {
         // 2024-03-10T12:00:00.123Z
@@ -1576,8 +1556,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Every path of a plan is checked before anything is deleted: a plan is read
-    /// from storage, and may be another engine's.
     #[tokio::test]
     async fn test_plan_of_files_outside_the_table_is_refused() {
         // A base path that differs when escaped, as Java stores it unescaped.
@@ -1616,8 +1594,6 @@ mod tests {
         assert!(files_of_plan(&table, &mismatched).is_err());
     }
 
-    /// The plan is stored only against the timeline it was made from. Commits may
-    /// come and go: those that complete later only leave more to clean.
     #[tokio::test]
     async fn test_clean_is_requested_only_on_the_planned_timeline() {
         let dir = tempfile::tempdir().unwrap();

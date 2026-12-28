@@ -46,13 +46,9 @@ use crate::write::metadata::ColumnStatsSource;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 
-/// One partition's directory on storage.
 pub(crate) struct PartitionListing {
-    /// Names of all files in it.
     pub file_names: HashSet<String>,
-    /// The file groups with their committed slices, replaced ones included.
     pub file_groups: Vec<FileGroup>,
-    /// Ids of the file groups with a log file whose slice is not known.
     pub undecided: HashSet<String>,
 }
 

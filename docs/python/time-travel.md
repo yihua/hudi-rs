@@ -161,9 +161,10 @@ Reading by a named tag or savepoint is not yet available in Python.
   appear in `get_timeline()`, although their timestamps still work for time travel as long as
   their files are on storage. See [timeline archival](maintenance.md#timeline-archival).
 - Every past commit's files stay on storage until the table is cleaned, by
-  [`clean()`](maintenance.md#clean-old-file-versions) or by Spark. Since 0.7.0 a time-travel read to a timestamp older than the latest clean retains
-  fails instead of returning a partial table. A cleaner that keeps a number of file versions
-  (`KEEP_LATEST_FILE_VERSIONS`) records no such timestamp, so only a timestamp before the
-  first active commit fails, and a read at a later one can return a partial table.
+  [`clean()`](maintenance.md#clean-old-file-versions) or by Spark. Since 0.7.0 a time-travel
+  read to a timestamp older than the latest clean retains fails instead of returning a partial
+  table. A cleaner that keeps a number of file versions (`KEEP_LATEST_FILE_VERSIONS`) records
+  no such timestamp, so only a timestamp before the first active commit fails, and a read at a
+  later one can return a partial table.
 - A handle reads the timeline it loaded when it was opened, plus its own writes. Open a new
   handle to see commits made elsewhere.

@@ -142,7 +142,6 @@ pub(crate) struct ListedInstants {
     /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
     /// DataFusion scan plans more than once per query.
     pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
-    /// Cleans that started deleting files and have not completed.
     pub inflight_cleans: Vec<Instant>,
     /// Completed savepoints, in requested-time order.
     pub savepoints: Vec<Instant>,
@@ -826,8 +825,6 @@ impl Timeline {
         Ok(())
     }
 
-    /// The earliest commit `clean` retains, from its metadata once it completed
-    /// and from its plan before.
     async fn retained_by_clean(&self, clean: &Instant) -> Result<Option<String>> {
         let read = async {
             if clean.state == State::Completed {
