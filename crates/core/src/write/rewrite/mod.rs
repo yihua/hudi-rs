@@ -781,8 +781,11 @@ pub async fn update_filter(
     updates: RecordBatch,
 ) -> Result<WriteResult> {
     table.reload_timeline_for_write().await?;
-    let updates =
-        crate::write::normalize_write_batch(&updates, crate::write::table_version(table))?;
+    let updates = crate::write::normalize_write_batch(
+        &updates,
+        crate::write::table_version(table),
+        crate::write::sanitize::mask(&table.hudi_configs),
+    )?;
     if updates.num_rows() != 1 {
         return Err(CoreError::Write(
             "update requires a single-row RecordBatch of SET values".to_string(),
