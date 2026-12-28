@@ -2796,17 +2796,46 @@ pub(crate) async fn fence_metadata_commit(storage: &Storage, instant: &str) -> R
     .await
 }
 
+/// [`fence_metadata_commit`], telling the two files apart: the outer error is
+/// that of the requested file, the inner one that of the inflight file.
+pub(crate) async fn store_metadata_fencing_files(
+    storage: &Storage,
+    instant: &str,
+) -> Result<Result<()>> {
+    let (inflight, ()) = crate::write::store_fencing_files(
+        storage,
+        &format!("{METADATA_BASE}/.hoodie/timeline"),
+        instant,
+        Action::DeltaCommit,
+        Vec::new(),
+        crate::write::inflight_commit_metadata_bytes("UPSERT", true)?,
+        async {},
+    )
+    .await?;
+    Ok(inflight)
+}
+
 /// Whether the MDT timeline holds a file of `instant`'s deltacommit, in any
 /// state.
 pub(crate) async fn has_metadata_commit(storage: &Storage, instant: &str) -> Result<bool> {
+    has_metadata_timeline_file(storage, |name| crate::write::is_at_instant(name, instant)).await
+}
+
+/// Whether the MDT timeline holds the completed deltacommit of `instant`.
+pub(crate) async fn is_metadata_commit_completed(storage: &Storage, instant: &str) -> Result<bool> {
+    let completed = format!("{instant}_");
+    has_metadata_timeline_file(storage, |name| name.starts_with(&completed)).await
+}
+
+async fn has_metadata_timeline_file(
+    storage: &Storage,
+    matches: impl Fn(&str) -> bool,
+) -> Result<bool> {
     match storage
         .list_files(Some(&format!("{METADATA_BASE}/.hoodie/timeline")))
         .await
     {
-        Ok(files) => Ok(files.iter().any(|file| {
-            file.name.starts_with(&format!("{instant}_"))
-                || file.name.starts_with(&format!("{instant}."))
-        })),
+        Ok(files) => Ok(files.iter().any(|file| matches(&file.name))),
         Err(crate::storage::error::StorageError::ObjectStoreError(
             object_store::Error::NotFound { .. },
         )) => Ok(false),

@@ -7265,3 +7265,491 @@ async fn test_commit_schema_changed_after_first_check_refused() {
         assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
     }
 }
+
+/// How a write of the matrix below changes the table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Verb {
+    Append,
+    Upsert,
+    Delete,
+    Overwrite,
+    Staged,
+}
+
+impl Verb {
+    /// Runs the write with rows named after `id`, in a partition of its own.
+    async fn run(self, table: &mut Table, id: &str) -> crate::Result<()> {
+        let rows = batch(id, &[(id, 1)]);
+        match self {
+            Verb::Append => table.append([rows]).await.map(|_| ()),
+            Verb::Upsert => table.upsert([rows]).await.map(|_| ()),
+            Verb::Delete => {
+                let key = crate::index::HoodieKey {
+                    record_key: "a".to_string(),
+                    partition_path: partition("sf"),
+                };
+                table.delete_keys([key]).await.map(|_| ())
+            }
+            Verb::Overwrite => table.overwrite([rows]).await.map(|_| ()),
+            Verb::Staged => {
+                let instant = table.start_commit(WriteOperationType::Upsert).await?;
+                let status = stage(table, &instant, id, "group-s", &[(id, 1)]).await;
+                table
+                    .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+                    .await
+                    .map(|_| ())
+            }
+        }
+    }
+
+    /// The rows of a table that held `a` and `b` once the write committed.
+    fn rows(self, id: &str) -> Vec<(String, i64)> {
+        match self {
+            Verb::Delete => expected(&[("b", 2)]),
+            Verb::Overwrite => expected(&[(id, 1)]),
+            _ => expected(&[("a", 1), ("b", 2), (id, 1)]),
+        }
+    }
+}
+
+/// When the second of two writes at one instant time goes on from before its
+/// requested file, both having planned from the same timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GoesOn {
+    /// Once the first stored its requested file and is about to list the
+    /// timeline.
+    AsTheFirstLists,
+    /// Up to its own listing before the first stores its requested file, and
+    /// to its end as the first lists the timeline.
+    BeforeTheFirst,
+    /// Once the first stores its first marker.
+    WhileTheFirstWrites,
+    /// Once the first committed.
+    AfterTheFirst,
+}
+
+fn on_data_timeline(path: &object_store::path::Path) -> bool {
+    let path = path.as_ref();
+    path.contains(".hoodie/timeline") && !path.contains("/metadata/")
+}
+
+/// Matches the first listing of the data timeline after the write's requested
+/// file is put.
+fn first_list_after_requested(
+    table: &mut Table,
+    task: futures::future::BoxFuture<'static, ()>,
+) -> Arc<BeforeRequestStore> {
+    let requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = requested.clone();
+    let listed = BeforeRequestStore::before_list(
+        table.file_system_view.storage.object_store.clone(),
+        move |path| on_data_timeline(path) && requested.load(std::sync::atomic::Ordering::SeqCst),
+        task,
+    );
+    let puts = BeforeRequestStore::before_put(
+        listed.clone(),
+        move |path| {
+            if on_data_timeline(path) && path.as_ref().ends_with(".requested") {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            false
+        },
+        async {}.boxed(),
+    );
+    set_store(table, puts);
+    listed
+}
+
+/// Of two processes that write at one instant time, as they can within one
+/// millisecond, at most one commits. A refused write leaves none of its files on either timeline and no
+/// data file, the committed one keeps every row, and later writes find both
+/// read paths right.
+#[tokio::test]
+async fn test_of_two_writes_at_one_instant_time_at_most_one_commits() {
+    use GoesOn::*;
+    let pairs = [
+        (Verb::Append, Verb::Overwrite),
+        (Verb::Upsert, Verb::Overwrite),
+        (Verb::Delete, Verb::Overwrite),
+        (Verb::Staged, Verb::Overwrite),
+        (Verb::Overwrite, Verb::Append),
+        (Verb::Overwrite, Verb::Upsert),
+        (Verb::Overwrite, Verb::Staged),
+        (Verb::Append, Verb::Upsert),
+    ];
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for metadata in [true, false] {
+            for (first, second) in pairs {
+                for goes_on in [
+                    AsTheFirstLists,
+                    BeforeTheFirst,
+                    WhileTheFirstWrites,
+                    AfterTheFirst,
+                ] {
+                    let staged = first == Verb::Staged || second == Verb::Staged;
+                    if table_type == TableTypeValue::MergeOnRead && staged {
+                        continue;
+                    }
+                    let ctx = format!(
+                        "{table_type:?}, metadata table: {metadata}, {second:?} beside {first:?}, \
+                         {goes_on:?}"
+                    );
+                    let run = one_instant_time(&table_type, metadata, first, second, goes_on);
+                    tokio::time::timeout(std::time::Duration::from_secs(60), run)
+                        .await
+                        .unwrap_or_else(|_| panic!("{ctx}: timed out"));
+                }
+            }
+        }
+    }
+}
+
+async fn one_instant_time(
+    table_type: &TableTypeValue,
+    metadata: bool,
+    first: Verb,
+    second: Verb,
+    goes_on: GoesOn,
+) {
+    let ctx = format!(
+        "{table_type:?}, metadata table: {metadata}, {second:?} beside {first:?}, {goes_on:?}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = create_table_with(dir.path(), metadata, true, table_type.clone()).await;
+    seed.append([batch("sf", &[("a", 1), ("b", 2)])])
+        .await
+        .unwrap();
+    drop(seed);
+    let data_before = data_file_names(dir.path());
+
+    let is_requested = |path: &object_store::path::Path| {
+        on_data_timeline(path) && path.as_ref().ends_with(".requested")
+    };
+    let instant_time = Arc::new(std::sync::Mutex::new(None::<String>));
+    let [go, done] = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let mut other = other_process(dir.path()).await;
+    let store = crate::storage::fault::SameInstantTimeStore::new(
+        other.file_system_view.storage.object_store.clone(),
+        instant_time.clone(),
+    );
+    set_store(&mut other, store);
+    let wait = {
+        let go = go.clone();
+        async move {
+            let _ = ready_tx.send(());
+            go.notified().await;
+        }
+        .boxed()
+    };
+    if goes_on == GoesOn::BeforeTheFirst {
+        first_list_after_requested(&mut other, wait);
+    } else {
+        let inner = other.file_system_view.storage.object_store.clone();
+        set_store(
+            &mut other,
+            BeforeRequestStore::before_put(inner, is_requested, wait),
+        );
+    }
+    let other_task = Arc::new(std::sync::Mutex::new(None));
+
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    // The second write goes on to its end while the first waits here.
+    let let_go = {
+        let (go, done) = (go.clone(), done.clone());
+        async move {
+            go.notify_one();
+            done.notified().await;
+        }
+        .boxed()
+    };
+    match goes_on {
+        GoesOn::AsTheFirstLists | GoesOn::BeforeTheFirst => {
+            first_list_after_requested(&mut table, let_go);
+        }
+        GoesOn::WhileTheFirstWrites => {
+            let markers = |path: &object_store::path::Path| {
+                path.as_ref().contains(".hoodie/.temp/") && !path.as_ref().contains("/metadata/")
+            };
+            let inner = table.file_system_view.storage.object_store.clone();
+            set_store(
+                &mut table,
+                BeforeRequestStore::before_put(inner, markers, let_go),
+            );
+        }
+        GoesOn::AfterTheFirst => {}
+    }
+    let store = {
+        let (slot, recorded, done) = (other_task.clone(), instant_time.clone(), done.clone());
+        BeforeRequestStore::before_put(
+            table.file_system_view.storage.object_store.clone(),
+            move |path| {
+                let matched = is_requested(path);
+                if matched {
+                    let name = path.filename().unwrap();
+                    *recorded.lock().unwrap() = name.split('.').next().map(String::from);
+                }
+                matched
+            },
+            async move {
+                *slot.lock().unwrap() = Some(tokio::spawn(async move {
+                    let result = second.run(&mut other, "y").await;
+                    done.notify_one();
+                    result
+                }));
+                let _ = ready_rx.await;
+            }
+            .boxed(),
+        )
+    };
+    set_store(&mut table, store);
+
+    let written = first.run(&mut table, "x").await;
+    go.notify_one();
+    let task = other_task.lock().unwrap().take();
+    let task = task.unwrap_or_else(|| panic!("{ctx}: did not fence: {written:?}"));
+    let refused = task.await.unwrap();
+    let instant = instant_time.lock().unwrap().clone().unwrap();
+
+    let lost = |error: &CoreError| {
+        assert!(
+            is_conflict(error, WriteConflictReason::InstantLost, &[]),
+            "{ctx}: {error}"
+        );
+    };
+    if refused.is_ok() {
+        // The first lost its requested file, so it stored nothing. The rows are
+        // not read: the store that renames the instant time leaves the names
+        // in the second's commit file as they are.
+        assert_eq!(goes_on, GoesOn::BeforeTheFirst, "{ctx}");
+        lost(&written.unwrap_err());
+        return;
+    }
+    lost(&refused.unwrap_err());
+    if goes_on != GoesOn::BeforeTheFirst {
+        assert!(written.is_ok(), "{ctx}: {written:?}");
+    }
+    let timeline = instant_files(&dir.path().join(".hoodie/timeline"), &instant);
+    let metadata_timeline = metadata_instant_files(dir.path(), &instant);
+    let mut read = match &written {
+        Ok(()) => {
+            assert_eq!(timeline.len(), 3, "{ctx}: {timeline:?}");
+            let files = if metadata { 3 } else { 0 };
+            assert_eq!(
+                metadata_timeline.len(),
+                files,
+                "{ctx}: {metadata_timeline:?}"
+            );
+            first.rows("x")
+        }
+        Err(error) => {
+            lost(error);
+            assert_eq!(timeline, Vec::<String>::new(), "{ctx}");
+            assert_eq!(metadata_timeline, Vec::<String>::new(), "{ctx}");
+            assert_eq!(data_file_names(dir.path()), data_before, "{ctx}");
+            expected(&[("a", 1), ("b", 2)])
+        }
+    };
+    let uncommitted: Vec<String> = data_file_names(dir.path())
+        .into_iter()
+        .filter(|name| name.contains("city=y"))
+        .collect();
+    assert_eq!(uncommitted, Vec::<String>::new(), "{ctx}");
+
+    for next in ["n1", "n2"] {
+        for listing in ["true", "false"] {
+            let options = ReadOptions::new().with_hudi_option("hoodie.metadata.enable", listing);
+            assert_eq!(
+                rows_with(dir.path(), &options).await,
+                read,
+                "{ctx}, before {next}, reads the metadata table: {listing}"
+            );
+        }
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        table.append([batch("la", &[(next, 5)])]).await.unwrap();
+        read.push((next.to_string(), 5));
+        read.sort();
+    }
+    assert_eq!(rollback_plans(dir.path()), 0, "{ctx}");
+}
+
+/// Paths of the data files under the partitions of the table in `dir`.
+fn data_file_names(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for partition in std::fs::read_dir(dir).unwrap() {
+        let partition = partition.unwrap();
+        let name = partition.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("city=") {
+            continue;
+        }
+        for file in std::fs::read_dir(partition.path()).unwrap() {
+            let file = file.unwrap().file_name().to_string_lossy().into_owned();
+            if file != ".hoodie_partition_metadata" {
+                names.push(format!("{name}/{file}"));
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// A write whose put of a fencing file fails removes, or leaves for the next
+/// write to roll back, every file it stored: later writes, their metadata
+/// table compactions and archival go on, and both read paths return every
+/// committed row. A put that lands and then reports that the file exists, as a
+/// retried request can, is refused as lost to another writer, except, when it
+/// is fenced with the instant, the metadata commit's inflight file, whose
+/// requested file the write knows it stored.
+#[tokio::test]
+async fn test_a_failed_fencing_put_stops_no_later_write() {
+    let options = [
+        ("hoodie.metadata.compact.max.delta.commits", "2"),
+        ("hoodie.keep.min.commits", "2"),
+        ("hoodie.keep.max.commits", "3"),
+    ];
+    for verb in [Verb::Append, Verb::Upsert, Verb::Delete, Verb::Overwrite] {
+        for metadata in [true, false] {
+            for (on_metadata, state) in [
+                (false, ".requested"),
+                (false, ".inflight"),
+                (true, ".requested"),
+                (true, ".inflight"),
+            ] {
+                if on_metadata && !metadata {
+                    continue;
+                }
+                for fault in [
+                    PutFault::LandedThenAlreadyExists,
+                    PutFault::LandedThenError,
+                    PutFault::NotLanded,
+                ] {
+                    let ctx = format!(
+                        "{verb:?}, metadata table: {metadata}, {fault:?} on {state}, of the \
+                         metadata table: {on_metadata}"
+                    );
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut table = create_table(dir.path(), metadata).await;
+                    table
+                        .append([batch("sf", &[("a", 1), ("b", 2)])])
+                        .await
+                        .unwrap();
+                    let store = FaultyPutStore::new(
+                        table.file_system_view.storage.object_store.clone(),
+                        fault,
+                        move |path| {
+                            let path = path.as_ref();
+                            path.contains(".hoodie/timeline/")
+                                && path.contains("/metadata/") == on_metadata
+                                && path.ends_with(state)
+                        },
+                    );
+                    set_store(&mut table, store.clone());
+                    let result = verb.run(&mut table, "x").await;
+                    assert!(!store.is_armed(), "{ctx}");
+                    drop(table);
+                    // An append stores the metadata commit's fencing files later.
+                    let known = on_metadata && state == ".inflight" && verb != Verb::Append;
+                    let mut read = match (fault, &result) {
+                        (PutFault::LandedThenAlreadyExists, Err(error)) => {
+                            assert!(
+                                is_conflict(error, WriteConflictReason::InstantLost, &[]),
+                                "{ctx}: {error}"
+                            );
+                            assert!(!known, "{ctx}");
+                            expected(&[("a", 1), ("b", 2)])
+                        }
+                        (PutFault::LandedThenAlreadyExists, Ok(())) => {
+                            assert!(known, "{ctx}");
+                            verb.rows("x")
+                        }
+                        (_, result) => {
+                            assert!(result.is_err(), "{ctx}");
+                            expected(&[("a", 1), ("b", 2)])
+                        }
+                    };
+                    let uri = dir.path().to_str().unwrap();
+                    let mut next = Table::new_with_options(uri, options).await.unwrap();
+                    for index in 0..8 {
+                        let id = format!("n{index}");
+                        next.append([batch("la", &[(&id, 5)])]).await.unwrap();
+                        read.push((id, 5));
+                    }
+                    read.sort();
+                    for listing in ["true", "false"] {
+                        let options =
+                            ReadOptions::new().with_hudi_option("hoodie.metadata.enable", listing);
+                        assert_eq!(
+                            rows_with(dir.path(), &options).await,
+                            read,
+                            "{ctx}, reads the metadata table: {listing}"
+                        );
+                    }
+                    let count = |timeline: &str, suffix: &str| {
+                        std::fs::read_dir(dir.path().join(timeline))
+                            .unwrap()
+                            .filter(|file| {
+                                let name = file.as_ref().unwrap().file_name();
+                                name.to_string_lossy().ends_with(suffix)
+                            })
+                            .count()
+                    };
+                    // Archival waits for a clean of the files an overwrite replaced.
+                    if verb != Verb::Overwrite || result.is_err() {
+                        let active = count(".hoodie/timeline", ".commit");
+                        assert!(active <= 4, "{ctx}: {active} commits not archived");
+                    }
+                    if metadata {
+                        let compactions = count(".hoodie/metadata/.hoodie/timeline", ".commit");
+                        assert!(compactions >= 2, "{ctx}: {compactions} compactions");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A write that starts in another process while one runs finds its heartbeat and
+/// is refused; the running write commits with its rows.
+#[tokio::test]
+async fn test_overlapping_writers_of_two_processes() {
+    for metadata in [true, false] {
+        for verb in [Verb::Append, Verb::Upsert, Verb::Overwrite] {
+            let ctx = format!("metadata table: {metadata}, {verb:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut seed = create_table(dir.path(), metadata).await;
+            seed.append([batch("sf", &[("a", 1), ("b", 2)])])
+                .await
+                .unwrap();
+            let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let mut other = other_process(dir.path()).await;
+            let slot = Arc::new(std::sync::Mutex::new(None));
+            let result = slot.clone();
+            let store = BeforeRequestStore::before_put(
+                table.file_system_view.storage.object_store.clone(),
+                |path| path.as_ref().ends_with(".parquet") && !path.as_ref().contains(".hoodie"),
+                async move {
+                    let later = other.append([batch("la", &[("o", 5)])]).await;
+                    *result.lock().unwrap() = Some(later);
+                }
+                .boxed(),
+            );
+            set_store(&mut table, store);
+            verb.run(&mut table, "x").await.unwrap();
+            let error = slot.lock().unwrap().take().unwrap().unwrap_err();
+            assert!(
+                is_conflict(&error, WriteConflictReason::InstantLost, &[]),
+                "{ctx}: {error}"
+            );
+            for listing in ["true", "false"] {
+                let options =
+                    ReadOptions::new().with_hudi_option("hoodie.metadata.enable", listing);
+                assert_eq!(
+                    rows_with(dir.path(), &options).await,
+                    verb.rows("x"),
+                    "{ctx}"
+                );
+            }
+        }
+    }
+}

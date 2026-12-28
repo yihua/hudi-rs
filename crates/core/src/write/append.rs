@@ -126,7 +126,6 @@ pub async fn append_batches(
             Vec::new(),
             inflight_bytes,
             cs1,
-            async { Ok(()) },
         )
         .await?;
 

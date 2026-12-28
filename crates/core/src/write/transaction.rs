@@ -242,11 +242,16 @@ pub(crate) async fn start_commit(
     )
     .await
     {
-        Ok(()) => {
+        Ok(listing) => {
             drop(locked);
-            fence
-                .refuse_other_writer(&instant, action, heartbeat_started)
-                .await
+            match listing {
+                Ok(listing) => {
+                    fence
+                        .refuse_other_writer(&listing, &instant, action, heartbeat_started)
+                        .await
+                }
+                Err(error) => Err(error),
+            }
         }
         Err(error) => match super::same_instant_time_conflict(&instant, &error) {
             Some(conflict) => {
@@ -284,8 +289,9 @@ impl Drop for AbandonOnDrop<'_> {
     }
 }
 
-/// Store the requested and inflight files of the staged commit `instant` of
-/// `action`.
+/// Store the requested file of the staged commit `instant` of `action`, then its
+/// inflight file, listing the timeline beside it. The outer error is that of
+/// the files, neither of which is then left.
 async fn fence_commit(
     table: &Table,
     storage: &Storage,
@@ -293,7 +299,7 @@ async fn fence_commit(
     action: &Action,
     requested_bytes: Vec<u8>,
     operation: WriteOperationType,
-) -> Result<()> {
+) -> Result<Result<super::rollback::TimelineListing>> {
     let timeline = timeline_dir(table);
     let mut fencing: Instant = format!("{instant}.{}.requested", action.as_ref()).parse()?;
     let requested = fencing.relative_path_with_base(&timeline)?;
@@ -305,14 +311,18 @@ async fn fence_commit(
     // The commit reads the operation back from here, so a recommit after a
     // restart needs only the instant.
     let inflight_bytes = inflight_commit_metadata_bytes(operation.as_ref(), is_layout_two(table))?;
-    if let Err(error) = storage.put_file_if_absent(&inflight, inflight_bytes).await {
+    let (stored, listing) = futures::join!(
+        storage.put_file_if_absent(&inflight, inflight_bytes),
+        super::rollback::list_timeline(storage, &timeline)
+    );
+    if let Err(error) = stored {
         // A requested-only instant is not listed as pending, yet holds back
         // archival until a write verb rolls it back.
         let _ = storage.delete_file(&inflight).await;
         let _ = storage.delete_file(&requested).await;
         return Err(error.into());
     }
-    Ok(())
+    Ok(listing)
 }
 
 /// The state of an instant of an action [`start_commit`] creates, on the
@@ -1308,6 +1318,19 @@ pub(crate) async fn ensure_committable(
     checked
 }
 
+/// The timeline as [`ensure_not_rolled_back`] checks it, or `None` for an action
+/// that is not a data write of the table, as a compaction completing as a
+/// `commit`, which it does not check.
+pub(crate) async fn list_for_last_check(
+    table: &Table,
+    action: &Action,
+) -> Result<Option<Vec<FileMetadata>>> {
+    if !is_staged_action(table, action.as_ref()) {
+        return Ok(None);
+    }
+    timeline_files(table).await.map(Some)
+}
+
 /// Checked under the table lock right before a data write stores its
 /// completed instant, for a write verb as for a staged commit: the instant is
 /// still inflight, no pending rollback targets it, and its heartbeat has not
@@ -1318,18 +1341,18 @@ pub(crate) async fn ensure_committable(
 /// stored does not delete it. A staged commit passes none and leaves its
 /// files to its caller's rollback. An instant another commit completed
 /// meanwhile is refused with its metadata table writes left as they are.
-/// Every refusal stops the instant's heartbeat, which guards nothing then. An action that is not a data write of the table, as a compaction
-/// completing as a `commit`, is not checked.
+/// Every refusal stops the instant's heartbeat, which guards nothing then.
+/// `listed` is what [`list_for_last_check`] returned.
 pub(crate) async fn ensure_not_rolled_back(
     table: &Table,
     instant: &str,
     action: &Action,
     written_paths: &[String],
+    listed: Result<Option<Vec<FileMetadata>>>,
 ) -> Result<()> {
-    if !is_staged_action(table, action.as_ref()) {
+    let Some(files) = listed? else {
         return Ok(());
-    }
-    let files = timeline_files(table).await?;
+    };
     let refusal = match commit_state(table, &files, instant) {
         CommitState::Completed(_) => {
             table.heartbeats.stop(instant).await;
