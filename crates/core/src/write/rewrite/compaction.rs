@@ -971,6 +971,49 @@ mod tests {
         assert_eq!((row_b.3, row_b.4), (21, later.requested_time.unwrap()));
     }
 
+    /// A compaction is pending as a `compaction` and completes as a `commit`.
+    /// Rolling back a completed one finds no pending write: it returns `false`
+    /// and leaves every file of the table.
+    #[tokio::test]
+    async fn test_rollback_of_a_completed_compaction_changes_nothing() {
+        fn files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, found);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        for metadata in ["true", "false"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = mor_table(dir.path(), &[("hoodie.metadata.enable", metadata)]).await;
+            table
+                .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+                .await
+                .unwrap();
+            table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+            let instant = table.compact().await.unwrap().requested_time.unwrap();
+            assert_eq!(completed_commits(dir.path()).len(), 1);
+            let state = |mut found: Vec<std::path::PathBuf>| {
+                files(dir.path(), &mut found);
+                found.sort();
+                found
+            };
+            let before = (state(Vec::new()), snapshot(&table).await);
+
+            let rolled_back = table.rollback(&instant).await.unwrap();
+
+            assert!(!rolled_back, "metadata table: {metadata}");
+            let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            for table in [&table, &reader] {
+                let after = (state(Vec::new()), snapshot(table).await);
+                assert_eq!(after, before, "metadata table: {metadata}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_compact_without_log_files_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
