@@ -106,15 +106,17 @@ The exception needs a second writer that does not check for others, such as Spar
 and that took the same instant time, in the same millisecond. On a table with a metadata table, one of
 these can then happen:
 
-- Reads return rows of the refused write, so writing them again stores them twice.
+- Reads return rows of the refused write, so writing them again stores them twice. They can also show
+  up only later, when older instants are archived.
 - Reads miss rows of the other write.
 - After a refused `append`, reads fail with a missing base file. The two files of the `append` on the
-  timeline stay as well.
+  timeline stay as well. While they are there, Spark can roll back the other, completed write and
+  delete its rows, so delete them by the rule below before Spark writes.
 
-To check for this, read the table with `hoodie.metadata.enable=false` as well. If the two reads differ,
-or the first one fails, stop all writers and
-[rebuild the metadata table](#rebuild-the-metadata-table). After that, reads can return the rows of
-the refused write, so look for them before you write the rows again.
+In every case, look for the rows of the refused write before you write them again. Then read the table
+with `hoodie.metadata.enable=false` as well. If the two reads differ, or the first one fails, stop all
+writers and [rebuild the metadata table](#rebuild-the-metadata-table), and look for the rows once
+more. Two reads that agree do not show that the rows are absent: both can return them.
 
 A refused `commit` or `recommit` can need cleanup. Two processes that start a write in the same
 millisecond can take the same instant time. If the other write completes, reads can return the rows
@@ -145,7 +147,17 @@ If Spark has already written, compare a read with `hoodie.metadata.enable=false`
 returns the missing rows, [rebuild the metadata table](#rebuild-the-metadata-table), then check for
 rows stored twice. Rows whose files Spark has deleted cannot be brought back.
 
+A `recommit` without statuses, as for a partition delete, can report success although the partition is
+not deleted. This needs another write that took the same instant time, in the same millisecond, and
+completed. It happens after a restart, or when the other write is a clustering. To check, open the
+table again and look up the instant in `get_history()`. If no entry with that `requested_time` has your
+operation as its `operation_type`, such as `DELETE_PARTITION`, run the write again under a new instant.
+
 ### Rebuild the metadata table
+
+The rebuild uses two Spark procedures, which take the name of a table in Spark's catalog. It drops the
+record index, which hudi-rs creates by default and does not build again. Later upserts and deletes then
+find the rows by scanning the stored keys, which takes longer on a large table.
 
 1. Stop all writers.
 2. Look in `.hoodie/timeline` for the two files of the refused write, and delete them if the rule

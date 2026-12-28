@@ -391,7 +391,9 @@ following Java's write client:
    again can store them twice. Given no statuses, it takes the completed instant
    for its own without reading it, unless this handle started the instant with
    another action. A clustering completes as a `replacecommit`, so the commit of
-   one is taken for that of a partition delete or an insert overwrite. The table
+   one is taken for that of a partition delete or an insert overwrite. `recommit`
+   then reports success although the partition is not deleted. This needs a
+   second writer with the same instant time, in the same millisecond. The table
    lock is in-process, so `recommit` requires the writer that started the
    instant to have stopped.
 7. `rollback(instant)` rolls back one pending write instant
@@ -411,8 +413,8 @@ following Java's write client:
    millisecond: the markers may be the other write's. If neither write
    completes, the next write that rolls failed writes back removes the files of
    both. If the other completes, the data files of the refused one stay. Its two
-   timeline files are deleted when the handle that started it is used again and
-   the other completed as another data commit action.
+   timeline files are deleted when the handle that started it is called for the
+   instant again and the other completed as another data commit action.
 
 A caller that acknowledges files before the commit keeps their statuses
 durable and calls `recommit` for each instant it checkpointed after a

@@ -2289,6 +2289,7 @@ async fn test_staged_commit_beside_a_completed_compaction_keeps_its_metadata_com
             ".hoodie/metadata/.hoodie/timeline/{instant}_{instant}.deltacommit"
         ));
         let log = metadata_log_at(dir.path(), &instant);
+        let data_files = data_file_names(dir.path());
         let (at, stored, stored_log) = (instant.clone(), metadata_commit.clone(), log.clone());
         let completes = async move {
             for name in [
@@ -2328,7 +2329,7 @@ async fn test_staged_commit_beside_a_completed_compaction_keeps_its_metadata_com
                 if started_here {
                     &["another write has the same instant time"]
                 } else {
-                    &[]
+                    &["it is not an inflight commit"]
                 }
             ),
             "{ctx}: {error}"
@@ -2336,12 +2337,19 @@ async fn test_staged_commit_beside_a_completed_compaction_keeps_its_metadata_com
         assert!(metadata_commit.exists(), "{ctx}");
         assert!(log.exists(), "{ctx}");
         // Only the handle that started the instant knows its own fencing files.
-        let left = instant_files(&dir.path().join(".hoodie/timeline"), &instant);
-        assert_eq!(
-            left.len(),
-            if started_here { 3 } else { 5 },
-            "{ctx}: {left:?}"
-        );
+        let mut left = vec![
+            format!("{instant}.compaction.inflight"),
+            format!("{instant}.compaction.requested"),
+            format!("{instant}_{instant}.commit"),
+        ];
+        if !started_here {
+            left.push(format!("{instant}.deltacommit.inflight"));
+            left.push(format!("{instant}.deltacommit.requested"));
+            left.sort();
+        }
+        let timeline = dir.path().join(".hoodie/timeline");
+        assert_eq!(instant_files(&timeline, &instant), left, "{ctx}");
+        assert_eq!(data_file_names(dir.path()), data_files, "{ctx}");
     }
 }
 
@@ -2491,12 +2499,32 @@ async fn test_refused_write_keeps_the_metadata_commit_of_a_pending_action() {
             .unwrap_or_else(|| panic!("{ctx}: the other write's metadata commit is gone"));
         let instant = theirs.split('_').next().unwrap();
         // The write's own files stay beside them.
-        assert!(metadata_log_at(dir.path(), instant).exists(), "{ctx}");
+        let mut in_metadata = metadata_writes(dir.path(), instant);
+        in_metadata.retain(|name| !name.starts_with(&format!("{instant}_")) || *name == theirs);
+        in_metadata.sort();
+        let logs = ["0-0-0", "5-6-7"].map(|token| format!(".files-0000-0_{instant}.log.1_{token}"));
+        let fencing =
+            ["inflight", "requested"].map(|state| format!("{instant}.deltacommit.{state}"));
+        let expected = [&logs[..], &fencing[..], &[theirs.clone()]].concat();
+        assert_eq!(in_metadata, expected, "{ctx}");
+        assert_eq!(
+            completed_metadata_commits(dir.path(), instant),
+            if replaces { 1 } else { 2 },
+            "{ctx}"
+        );
         let left = data_files + usize::from(!is_staged);
         assert_eq!(data_file_names(dir.path()).len(), left, "{ctx}");
         // A staged commit keeps its fencing files for the rollback of its instant.
-        let left = instant_files(&timeline, instant).len();
-        assert_eq!(left, if is_staged { 4 } else { 2 }, "{ctx}");
+        let mut left = vec![
+            format!("{instant}.replacecommit.inflight"),
+            format!("{instant}.replacecommit.requested"),
+        ];
+        if is_staged {
+            left.push(format!("{instant}.commit.requested"));
+            left.push(format!("{instant}.inflight"));
+            left.sort();
+        }
+        assert_eq!(instant_files(&timeline, instant), left, "{ctx}");
         assert_eq!(
             heartbeat_files(dir.path()).len(),
             usize::from(replaces),
@@ -2522,6 +2550,7 @@ async fn test_staged_commit_keeps_the_metadata_commit_of_a_pending_action() {
         ".hoodie/metadata/.hoodie/timeline/{instant}_{instant}.deltacommit"
     ));
     let log = metadata_log_at(dir.path(), &instant);
+    let data_files = data_file_names(dir.path());
     let (at, stored, stored_log) = (instant.clone(), theirs.clone(), log.clone());
     let arrives = async move {
         std::fs::remove_file(timeline.join(format!("{at}.inflight"))).unwrap();
@@ -2551,12 +2580,27 @@ async fn test_staged_commit_keeps_the_metadata_commit_of_a_pending_action() {
         .await
         .unwrap_err();
     assert!(!store.is_armed());
+    // Which file the timeline listing returns first decides the check that refuses.
     assert!(
-        is_conflict(&error, WriteConflictReason::InstantLost, &[]),
+        [
+            "another write has the same instant time",
+            "it is not an inflight commit"
+        ]
+        .iter()
+        .any(|part| is_conflict(&error, WriteConflictReason::InstantLost, &[part])),
         "{error}"
     );
     assert!(theirs.exists());
     assert!(log.exists());
+    assert_eq!(data_file_names(dir.path()), data_files);
+    assert_eq!(
+        instant_files(&dir.path().join(".hoodie/timeline"), &instant),
+        [
+            format!("{instant}.clean.inflight"),
+            format!("{instant}.clean.requested"),
+            format!("{instant}.commit.requested"),
+        ]
+    );
 }
 
 /// The other commit completes while `commit` compares the markers with its
