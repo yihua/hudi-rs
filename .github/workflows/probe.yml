@@ -1,0 +1,25 @@
+name: Probe
+on: [push]
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: fp/probe-1522l-main, path: main}
+      - uses: actions/checkout@v7
+        with: {ref: fp/probe-1522l-head, path: head}
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: |
+          for v in main head; do
+            (cd $v && cargo test --release -p hudi-core --no-default-features --test zz_probe --no-run)
+            cp $(ls -t $v/target/release/deps/zz_probe-* | grep -v "\\.d$" | head -1) bin-$v
+            rm -rf $v/target
+          done
+      - run: |
+          set +e
+          for v in main head; do for b in 3072 4096 6144 8192 12288 16384 65536; do
+            BLOCK=$b ./bin-$v --ignored --nocapture --test-threads=1 limit_1522 > out.txt 2>&1
+            echo "LIMIT $v block $b exit $?: $(grep -o "LIMIT block.*\|overflowed its stack\|SIGABRT" out.txt | tr "\n" " " | cut -c1-200)"
+          done; done
+          exit 0
