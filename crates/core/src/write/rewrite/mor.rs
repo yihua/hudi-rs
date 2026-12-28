@@ -1132,8 +1132,8 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
         if old.num_rows() == 0 {
             continue;
         }
-        let old_keys = keys(&old, MetaField::RecordKey.as_ref())?;
-        let wanted: HashSet<&String> = moved_keys.iter().collect();
+        let old_keys = row_record_keys(&table.hudi_configs, &old)?;
+        let wanted: HashSet<&str> = moved_keys.iter().map(String::as_str).collect();
         let (Some(old_ordering), Some(new_ordering)) = (
             nested_column(&old, ordering_field)?,
             nested_column(incoming, ordering_field)?,
@@ -1145,7 +1145,7 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
             old_ordering.as_ref(),
             arrow_schema::SortOptions::default(),
         )?;
-        for (old_row, old_key) in old_keys.iter().enumerate() {
+        for (old_row, old_key) in old_keys.iter().flatten().enumerate() {
             if !wanted.contains(old_key) {
                 continue;
             }
@@ -1153,7 +1153,7 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
                 continue;
             };
             if cmp(new_row, old_row) == std::cmp::Ordering::Less {
-                rejected.insert(old_key.clone());
+                rejected.insert(old_key.to_string());
             }
         }
     }
