@@ -389,7 +389,8 @@ following Java's write client:
    markers. On a table without a metadata table, readers count the files of the
    refused statuses, since their instant time is that of a completed commit, so
    a caller that writes the rows again can store them twice. Given no statuses,
-   it takes the completed instant for its own without reading it. The table
+   it takes the completed instant for its own without reading it, unless this
+   handle started the instant with another action. The table
    lock is in-process, so `recommit` requires the writer that started the
    instant to have stopped.
 7. `rollback(instant)` rolls back one pending write instant

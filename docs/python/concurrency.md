@@ -107,9 +107,13 @@ millisecond can take the same instant time. If the other write completes, reads 
 of the refused one too, so writing them again can store them twice. The refused write's two files on
 the timeline can also make Spark roll back the other, completed write and delete its rows.
 
-Once the other write has finished and before Spark writes to the table, stop all writers and look in
-`.hoodie/timeline` for the files that start with the instant time. Delete the two files of the
-refused write only if both of these hold:
+Once the other write has finished, call `rollback(instant)` on the `HudiTable` that started the
+instant. If the other write completed, the call raises an error, but it removes the two files. Look
+in `.hoodie/timeline` to check that they are gone. If they are not, follow the rule below.
+
+After a restart, no `HudiTable` knows which files are the refused write's. Before Spark writes to the
+table, stop all writers and look in `.hoodie/timeline` for the files that start with the instant
+time. Delete the two files of the refused write only if both of these hold:
 
 - A completed file is there, named `<instant>_<completion time>.<action>`, whose action is `commit`,
   `deltacommit` or `replacecommit`.
