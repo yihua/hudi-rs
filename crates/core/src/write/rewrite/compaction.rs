@@ -342,8 +342,8 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
         .as_ref()
         .map(|storage| std::sync::Arc::downgrade(&storage.object_store));
     let handle = tokio::spawn(async move {
-        // `options` are this table's resolved configs, so skip the conflict check against
-        // `hoodie.properties`; a persisted change since opening must not fail the reopen.
+        // `options` were resolved when this table was opened, so skip the conflict check against
+        // `hoodie.properties`; a persisted change since then must not fail the reopen.
         let mut builder = TableBuilder::from_base_uri(&task_base_path).with_options(options);
         if let Some(storage) = injected {
             builder = builder.with_shared_storage(storage);
