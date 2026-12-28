@@ -3444,7 +3444,8 @@ impl Table {
     /// write verb such as [`Self::append`], on any handle in this process,
     /// fails with [`CoreError::WriteConflict`] rather than roll it back. By
     /// default a table has one writer process: a write verb in another process
-    /// rolls the instant back, and its commit then usually fails. The call
+    /// rolls the instant back, and its commit can then fail, or report success
+    /// and lose its rows. The call
     /// fails with [`CoreError::WriteConflict`], and leaves nothing on the
     /// timeline, when it finds another instant at the instant time it was
     /// given, as another process can create; call it again.
@@ -3654,11 +3655,10 @@ impl Table {
     /// its commit and has its markers deleted. Fails with
     /// [`CoreError::WriteConflict`] when that commit does not hold the files
     /// of `statuses`: another process completed a write of its own at the same
-    /// instant time, or the instant was committed with other statuses. On a
-    /// table without a metadata table, readers may already return the rows of
-    /// those files, so read the table before writing them again. Given no
-    /// statuses, the commit is not checked. Fails if a status's file does not
-    /// exist.
+    /// instant time, or the instant was committed with other statuses.
+    /// Readers may already return the rows of those files, so read the table
+    /// before writing them again. Given no statuses, the commit is not
+    /// checked. Fails if a status's file does not exist.
     ///
     /// The instant is opened on this handle before the timeline is read, so
     /// from then on no write verb in this process rolls it back. Under the

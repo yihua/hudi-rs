@@ -25,12 +25,13 @@ hudi-rs supports one writer per table at a time. Writers in separate processes o
 machines, including Spark jobs writing the same table, are not coordinated, and running them at
 the same time is not supported. By default nothing detects it:
 
-- When two processes write at once, both writes can report success although the rows of one are
-  lost.
+- Two processes that write at the same time can both report success while one loses rows. An
+  overwrite can also lose the rows it replaced. Set `LAZY` in every hudi-rs process to have one of
+  them refused instead, see [below](#detect-a-second-writer).
 - A write rolls back every pending write it finds from another process, also one still running
-  there, whose commit then usually raises `HudiWriteConflictError`. If that commit was already
-  finishing, it can report success and still lose its rows, because the rollback deletes its files.
-  A Spark or Flink writer that sees a running hudi-rs write does the same.
+  there. That write then raises `HudiWriteConflictError`, or reports success and loses its rows,
+  because the rollback deletes its files. A Spark or Flink writer that sees a running hudi-rs write
+  rolls it back too.
 
 Writes that overlap in one process are detected on a table of version 8 or later: through separate
 handles on the same path, at least one of them raises `HudiWriteConflictError`.
@@ -62,7 +63,8 @@ write.
 **Do not add it to `.hoodie/hoodie.properties` of a table that Spark also writes.** Spark reads it
 from there and then uses `LAZY` too. Spark under `LAZY` does not stop for a hudi-rs write
 that is running, so both can report success while the rows of one are lost. With its default
-setting, Spark rolls the hudi-rs write back, and that write usually fails with an error.
+setting, Spark rolls the hudi-rs write back, and that write can fail with an error, or report
+success and lose its rows.
 
 On a table of version 8 or later, a handle with this setting behaves as follows:
 
@@ -86,14 +88,44 @@ depends on the keys:
 - The table stores the older key and you pass the current one: the table opens and your value is
   used.
 
-This is rare: a table stores the setting only when someone added it to the table's properties, or
-passed it to `HudiTable.create` in hudi-rs 0.7.0 or earlier.
+A table stores the setting only when someone added it to the table's properties, or passed it to
+`HudiTable.create` in hudi-rs 0.7.0 or earlier.
 
 Check the spelling: any value other than `LAZY`, in either case, leaves the detection off without an
 error. hudi-rs logs a warning for a value it does not know, but Python and C++ do not show it today.
 
 This makes hudi-rs refuse to write beside a writer that keeps a heartbeat. It does not make Spark
 refuse, and it does not let two processes write at once.
+
+### After a write conflict
+
+A refused `append`, `upsert`, `delete` or `overwrite` needs no cleanup. Wait until the other write has
+finished, open the table again, and read it before you write the rows again.
+
+A refused `commit` or `recommit` can need one. Two processes that start a write in the same
+millisecond can take the same instant time. If the other write completes, reads can return the rows
+of the refused one too, so writing them again can store them twice. The refused write's two files on
+the timeline can also make Spark roll back the other, completed write and delete its rows.
+
+Once the other write has finished and before Spark writes to the table, stop all writers and look in
+`.hoodie/timeline` for the files that start with the instant time. Delete the two files of the
+refused write only if both of these hold:
+
+- A completed file is there, named `<instant>_<completion time>.<action>`, whose action is `commit`,
+  `deltacommit` or `replacecommit`.
+- No completed file has the action of the refused write. If one has, that may be your own commit:
+  keep the files.
+
+| The refused write | Its action | Its two files |
+|---|---|---|
+| Insert, upsert or delete, copy-on-write | `commit` | `<instant>.commit.requested`, `<instant>.inflight` |
+| Insert, upsert or delete, merge-on-read | `deltacommit` | `<instant>.deltacommit.requested`, `<instant>.deltacommit.inflight` |
+| Insert overwrite or partition delete | `replacecommit` | `<instant>.replacecommit.requested`, `<instant>.replacecommit.inflight` |
+
+If Spark has already written, compare a read with `hoodie.metadata.enable=false`. When only that read
+returns the missing rows, rebuild the metadata table with Spark's `delete_metadata_table` and
+`create_metadata_table` procedures, then check for rows stored twice. Rows whose files Spark has
+deleted cannot be brought back.
 
 ## Compaction beside writes
 
