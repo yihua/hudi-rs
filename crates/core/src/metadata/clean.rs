@@ -406,6 +406,29 @@ pub(crate) mod tests {
         assert_eq!(retained.earliest_commit_to_retain(), None);
     }
 
+    /// Only the time of the instant to retain is a boundary, so a plan that gives
+    /// it an unknown action or state is finished with the same one.
+    #[test]
+    fn test_the_action_and_state_of_the_instant_to_retain_do_not_matter() {
+        let files = BTreeMap::from([("p".to_string(), vec!["f".to_string()])]);
+        for (timestamp, expected) in [("2", Some("2")), ("", None)] {
+            let plan = CleanerPlan {
+                earliest_instant_to_retain: Some(ActionInstant {
+                    timestamp: timestamp.to_string(),
+                    action: "someaction".to_string(),
+                    state: "SOMESTATE".to_string(),
+                }),
+                ..CleanerPlan::new("file:/t", "KEEP_LATEST_COMMITS", &files, None, "3", &[])
+            };
+            let read = CleanerPlan::from_avro_bytes(&plan.to_avro_bytes().unwrap()).unwrap();
+            assert_eq!(read, plan);
+            assert_eq!(read.earliest_retained(), expected);
+            let clean = read.completed_avro_bytes("4", 1).unwrap();
+            let clean = CleanMetadata::from_avro_bytes(&clean).unwrap();
+            assert_eq!(clean.earliest_commit_to_retain(), expected);
+        }
+    }
+
     #[test]
     fn test_files_to_delete_refuses_plans_that_are_not_implemented() {
         let files = BTreeMap::from([("p".to_string(), vec!["f".to_string()])]);
