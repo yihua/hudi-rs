@@ -2390,6 +2390,7 @@ mod tests {
                     None,
                     1,
                     1,
+                    crate::write::archival::CleanerRetention::None,
                 )
                 .await
                 .unwrap();
