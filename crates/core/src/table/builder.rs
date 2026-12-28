@@ -43,7 +43,7 @@ use crate::table::validation::validate_configs;
 use crate::timeline::Timeline;
 use crate::timeline::loader::{PrelistedTimeline, layout_two_active_timeline_dir};
 use crate::util::collection::extend_if_absent;
-use crate::write::lock::is_supported_concurrency_setting;
+use crate::write::lock::{is_concurrency_setting, is_supported_concurrency_setting};
 
 /// Builder that opens an existing [`Table`] with options.
 ///
@@ -240,6 +240,7 @@ impl TableBuilder {
         shared_storage: Option<&Storage>,
         conflict_check: ConflictCheck,
     ) -> Result<Table> {
+        let passed_caller_settings = option_resolver.passed_caller_settings();
         let (storage, prelisted_timeline) = option_resolver
             .resolve_options_with_timeline_listing(shared_storage, conflict_check)
             .await?;
@@ -278,6 +279,7 @@ impl TableBuilder {
 
         Ok(Table {
             hudi_configs,
+            passed_caller_settings,
             storage_options,
             storage,
             timeline,
@@ -578,6 +580,19 @@ impl OptionResolver {
         options.extend(table_properties);
 
         Ok(())
+    }
+
+    pub(crate) fn is_caller_setting(key: &str) -> bool {
+        key == HudiReadConfig::FileGroupReaderVersion.as_ref() || is_concurrency_setting(key)
+    }
+
+    fn passed_caller_settings(&self) -> Arc<HashSet<String>> {
+        let keys = self.hudi_options.keys().chain(self.options.keys());
+        Arc::new(
+            keys.filter(|key| Self::is_caller_setting(key))
+                .cloned()
+                .collect(),
+        )
     }
 
     fn is_overridden(key: &str, options: &HashMap<String, String>) -> bool {

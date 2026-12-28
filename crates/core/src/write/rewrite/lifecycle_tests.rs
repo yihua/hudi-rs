@@ -2533,10 +2533,25 @@ async fn test_single_writer_refuses_unsupported_settings() {
     std::fs::write(&properties, &text).unwrap();
     let before = timeline();
     let path = dir.path().to_str().unwrap();
-    for (options, blocked) in [
-        (vec![], vec![single_writer, in_process]),
-        (vec![single_writer], vec![in_process]),
-        (vec![in_process], vec![single_writer]),
+    let stored_mode = format!("{MODE}=OPTIMISTIC_CONCURRENCY_CONTROL");
+    let stored_provider =
+        format!("{PROVIDER}=org.apache.hudi.client.transaction.lock.FileSystemBasedLockProvider");
+    for (options, blocked, refused) in [
+        (
+            vec![],
+            vec![single_writer, in_process],
+            format!("Not supported: {stored_mode} and {stored_provider}. "),
+        ),
+        (
+            vec![single_writer],
+            vec![in_process],
+            format!("Not supported: {stored_provider}. "),
+        ),
+        (
+            vec![in_process],
+            vec![single_writer],
+            format!("Not supported: {stored_mode}. "),
+        ),
     ] {
         let mut stored = Table::new_with_options(path, options.clone())
             .await
@@ -2548,6 +2563,7 @@ async fn test_single_writer_refuses_unsupported_settings() {
         let CoreError::Unsupported(message) = &error else {
             panic!("{options:?}: {error}");
         };
+        assert!(message.starts_with(&refused), "{options:?}: {message}");
         for (key, value) in [single_writer, in_process] {
             assert_eq!(
                 message.contains(&format!("{key}={value}")),
