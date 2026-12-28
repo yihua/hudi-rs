@@ -490,7 +490,7 @@ pub(crate) async fn delete_fencing_files(
 
 /// What a data write needs to fence its instant besides the fencing files:
 /// the heartbeat it starts before them and the snapshot it checks the
-/// timeline against after them.
+/// timeline against once the requested file is stored.
 ///
 /// Together these refuse a second writer without a cross-process lock. A
 /// write that finds another write's instant pending with a live heartbeat
