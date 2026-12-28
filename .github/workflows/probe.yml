@@ -1,0 +1,21 @@
+name: Probe
+on: [push]
+permissions: {contents: read, actions: read}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          mkdir -p $RUNNER_TEMP/w && cd $RUNNER_TEMP
+          gh run download 52409846037 -R yihua/hudi-rs -n python-artifact-ubuntu-24.04-3.13 -D w; find w -name "*.whl"
+          python -m venv new && new/bin/pip -q install pyspark==4.1.4 pyarrow $(find w -name "*.whl" | head -1)
+          python -m venv old && old/bin/pip -q install hudi==0.7.0 pyarrow
+          curl -sfLo hudi.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark4.1-bundle_2.13/1.2.1/hudi-spark4.1-bundle_2.13-1.2.1.jar
+      - run: |
+          cd $RUNNER_TEMP; export JAVA_HOME=$JAVA_HOME_17_X64 PYSPARK_PYTHON=$RUNNER_TEMP/new/bin/python
+          PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $RUNNER_TEMP/hudi.jar pyspark-shell" $PYSPARK_PYTHON $GITHUB_WORKSPACE/probe/rebuild.py $RUNNER_TEMP/out $RUNNER_TEMP/old/bin/python 2>$RUNNER_TEMP/err.txt; tail -60 $RUNNER_TEMP/err.txt | cut -c1-300
