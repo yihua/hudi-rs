@@ -158,7 +158,8 @@ Readers never see the partial data, since a commit is visible only once it compl
 If the process was killed in the middle of a write, that write's last heartbeat still looks live for
 10 minutes by default. Until it expires, new writes raise `HudiWriteConflictError`, because they
 cannot tell the crashed write from a running one. Make sure the old process has stopped, then retry
-after that time.
+after that time, or call `rollback(instant)` with the instant time the error names and retry at once.
+Do not call it while the old process may still run: it deletes that write's files.
 
 A write can also fail after the metadata table compacted its changes in. hudi-rs then refuses to
 roll it back, because the metadata table would still list its files, and later writes raise an
