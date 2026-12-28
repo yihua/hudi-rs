@@ -1694,6 +1694,13 @@ pub async fn update_column_stats_partitions(
             update
                 .ranges
                 .retain(|r| indexed_columns.contains(&r.column_name));
+            // The partition range must cover an all-NaN file. Without
+            // partition_stats its record would only hide the file.
+            if is_partition_stats_enabled(table) {
+                for range in &mut update.ranges {
+                    range.range_known |= range.min_value.is_some() && range.max_value.is_some();
+                }
+            }
             update
         })
         .collect();
