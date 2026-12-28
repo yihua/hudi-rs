@@ -554,8 +554,8 @@ known; a pending rollback or restore of a completed commit, since undoing that c
 makes an older slice the latest one; a replaced file group that would go whole but for a
 pending plan, a stray file or an unplaced log file, since Java's archiver takes a clean
 past the replacecommit as proof that the group is gone, archives the replacecommit, and
-the group is read again; and the options in `UNSUPPORTED_OPTIONS`, when they
-are not at their default.
+the group is read again; a partition storage keeps under another path (**Paths** below);
+and the options in `UNSUPPORTED_OPTIONS`, when they are not at their default.
 
 #### Running a clean
 
@@ -584,8 +584,13 @@ clean a second time.
 
 **Paths.** Before anything is deleted, each path of a plan must be inside this table,
 outside `.hoodie`, and in the partition the plan lists it under, which is where the
-metadata table drops it from. Files are deleted by relative path from this table's own
-storage, so the plan of a table copied to another account applies to the copy.
+metadata table drops it from. A partition that storage keeps under another path than its
+name, as it does for one with a `..` segment or a tab, is refused, both as one to delete
+from and in a pending compaction, log compaction or clustering plan. Two plans can spell
+such a partition differently, and the files one of them reads would not be recognized.
+Partitions that differ only in case are not detected, although a case-insensitive file
+system keeps them in one directory. Files are deleted by relative path from this table's
+own storage, so the plan of a table copied to another account applies to the copy.
 
 **Finishing a pending clean**, from here or from Java, runs steps 3 and 4 with the stored
 plan. A plan of an older version, or one that deletes partition directories or bootstrap

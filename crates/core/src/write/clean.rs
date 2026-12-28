@@ -400,6 +400,9 @@ async fn plan_from(table: &Table, timeline_files: &[FileMetadata]) -> Result<Cle
             }
         }
     }
+    for partition in plan.files_to_delete.keys() {
+        ensure_kept_as_written(table, partition)?;
+    }
     for files in plan
         .files_to_delete
         .values_mut()
@@ -754,11 +757,16 @@ fn files_of_plan(table: &Table, plan: &CleanerPlan) -> Result<Vec<(String, Strin
         .into_iter()
         .map(|(partition, name, path)| {
             let relative = relative_path(partition, &name);
-            let is_inside = !relative
-                .split('/')
-                .any(|part| matches!(part, "" | "." | ".."))
-                && !relative.starts_with(".hoodie/");
-            if !is_inside || relative_to_base(&base, path)? != relative {
+            ensure_kept_as_written(table, partition)?;
+            let first = relative.split('/').next().unwrap_or_default();
+            if name.is_empty()
+                || first.eq_ignore_ascii_case(".hoodie")
+                || !table
+                    .file_system_view
+                    .storage
+                    .keeps_path_as_written(&relative)
+                || relative_to_base(&base, path)? != relative
+            {
                 return Err(CoreError::Unsupported(format!(
                     "the plan names {path} as a file of partition '{partition}'"
                 )));
@@ -766,6 +774,20 @@ fn files_of_plan(table: &Table, plan: &CleanerPlan) -> Result<Vec<(String, Strin
             Ok((partition.to_string(), name))
         })
         .collect()
+}
+
+fn ensure_kept_as_written(table: &Table, partition: &str) -> Result<()> {
+    if table
+        .file_system_view
+        .storage
+        .keeps_path_as_written(partition)
+    {
+        return Ok(());
+    }
+    Err(CoreError::Unsupported(format!(
+        "storage keeps partition {partition:?} under another path, so what still reads its files \
+         is not known"
+    )))
 }
 
 fn relative_path(partition: &str, name: &str) -> String {
@@ -954,6 +976,7 @@ async fn slices_read_by_plans(
     .await?;
     let mut earliest: HashMap<FileGroupKey, String> = HashMap::new();
     for (key, instant) in slices.into_iter().flatten() {
+        ensure_kept_as_written(table, &key.0)?;
         earliest
             .entry(key)
             .and_modify(|known| {
@@ -1566,7 +1589,7 @@ mod tests {
             let files = BTreeMap::from([(partition.to_string(), vec![name.to_string()])]);
             CleanerPlan::new(base, "KEEP_LATEST_COMMITS", &files, None, "", &[])
         };
-        for (partition, name) in [("", "f"), ("p=1/q=a%20b", "f")] {
+        for (partition, name) in [("", "f"), ("p=1/q=a%20b", "f"), ("p=a\u{85}b", "f")] {
             for base in [format!("file:{base}"), format!("file://{base}/")] {
                 let files = files_of_plan(&table, &plan(&base, partition, name)).unwrap();
                 assert_eq!(files, [(partition.to_string(), name.to_string())]);
@@ -1579,8 +1602,15 @@ mod tests {
             (&inside, "p/..", "f"),
             (&inside, "p", ".."),
             (&inside, "p", ""),
+            (&inside, "", ""),
             (&inside, "/p", "f"),
             (&inside, ".hoodie/timeline", "f"),
+            (&inside, ".HOODIE", "hoodie.properties"),
+            (&inside, "p=x/../y", "f"),
+            (&inside, "p=a\tb", "f"),
+            (&inside, "\t.hoodie/timeline", "f"),
+            (&inside, ".\t.", "f"),
+            (&inside, "p", "f\t"),
         ] {
             let result = files_of_plan(&table, &plan(base, partition, name));
             assert!(

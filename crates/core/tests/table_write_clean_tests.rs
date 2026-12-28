@@ -338,6 +338,47 @@ async fn test_plan_clean_keeps_slices_pending_plans_read() {
     }
 }
 
+/// Plans can spell a partition differently when storage keeps it under another
+/// path, so neither its own files nor any others are cleaned around such a plan.
+#[tokio::test]
+async fn test_clean_refuses_a_partition_storage_respells() {
+    let refused = |result: Result<(), CoreError>, partition: &str| {
+        let error = result.unwrap_err();
+        assert!(matches!(error, CoreError::Unsupported(_)), "{error:?}");
+        let named = format!("partition {partition:?}");
+        assert!(error.to_string().contains(&named), "{error}");
+    };
+    for city in ["x/../y", "a\tb"] {
+        let dir = tempdir().unwrap();
+        let mut table = create(dir.path(), TableTypeValue::CopyOnWrite, true).await;
+        for value in 0..4 {
+            table.upsert([row_in(city, value)]).await.unwrap();
+        }
+        let before = all_files(dir.path());
+        let named = format!("city={city}");
+        let planned = plan(dir.path(), LATEST_VERSION_ONLY).await;
+        refused(planned.map(|_| ()), &named);
+        let cleaned = clean(dir.path(), LATEST_VERSION_ONLY).await;
+        refused(cleaned.map(|_| ()), &named);
+        assert_eq!(all_files(dir.path()), before);
+    }
+
+    let dir = tempdir().unwrap();
+    let mut table = create(dir.path(), TableTypeValue::CopyOnWrite, true).await;
+    let t = upserts(&mut table, 0..4).await;
+    let partition = partition(dir.path());
+    let read = files_of(dir.path(), &[&t[1]])[&partition][0].clone();
+    let path = dir.path().join(&partition).join(&read);
+    let respelled = format!("x/../{partition}");
+    let requested = dir
+        .path()
+        .join(".hoodie/timeline/29990101000000000.replacecommit.requested");
+    let clustering = clustering_plan(path.to_str().unwrap(), &respelled);
+    std::fs::write(&requested, clustering).unwrap();
+    let planned = plan(dir.path(), LATEST_VERSION_ONLY).await;
+    refused(planned.map(|_| ()), &respelled);
+}
+
 /// Undoing the latest commit makes the slice before it the latest one, which a
 /// clean would have deleted.
 #[tokio::test]
