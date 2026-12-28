@@ -1,0 +1,7 @@
+name: Hold
+on: [workflow_dispatch]
+jobs:
+  hold:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: "true"
