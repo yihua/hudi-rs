@@ -50,6 +50,8 @@ def main() -> int:
             "spark.sql.catalog.spark_catalog",
             "org.apache.spark.sql.hudi.catalog.HoodieCatalog",
         )
+        # The procedures would upgrade a table of an older version on the way.
+        .config("hoodie.write.auto.upgrade", "false")
         .getOrCreate()
     )
     path = args.path
