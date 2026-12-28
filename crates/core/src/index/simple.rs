@@ -39,7 +39,7 @@ impl SimpleIndex {
         table: &Table,
         keys: &[HoodieKey],
     ) -> Result<HashMap<HoodieKey, Vec<RecordLocation>>> {
-        let by_record_key = self.copies_by_record_key(table, keys).await?;
+        let by_record_key = self.copies_by_record_key(table, keys, true).await?;
         Ok(keys
             .iter()
             .map(|key| {
@@ -56,6 +56,7 @@ impl SimpleIndex {
         &self,
         table: &Table,
         keys: &[HoodieKey],
+        every_copy: bool,
     ) -> Result<HashMap<String, Vec<RecordLocation>>> {
         let requested = keys
             .iter()
@@ -65,7 +66,11 @@ impl SimpleIndex {
         if requested.is_empty() {
             return Ok(by_record_key);
         }
-        let slices = table.plan_file_slices_for_replace().await?;
+        let slices = if every_copy {
+            table.plan_file_slices_for_replace().await?
+        } else {
+            table.plan_file_slices(&ReadOptions::new()).await?
+        };
         if slices.is_empty() {
             return Ok(by_record_key);
         }
@@ -115,7 +120,7 @@ impl HoodieIndex for SimpleIndex {
         table: &Table,
         keys: &[HoodieKey],
     ) -> Result<HashMap<HoodieKey, Option<RecordLocation>>> {
-        let by_record_key = self.copies_by_record_key(table, keys).await?;
+        let by_record_key = self.copies_by_record_key(table, keys, false).await?;
         let mut locations = keys
             .iter()
             .cloned()

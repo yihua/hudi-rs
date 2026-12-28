@@ -292,7 +292,14 @@ async fn mor_upsert_rows(
     // key inserted into a log would be inserted again by a Java writer.
     let sizing = crate::write::sizing::SizingConfig::from_table(table);
     let avg_record_size = crate::write::sizing::average_record_size(table, &sizing).await;
-    let slices_by_partition = crate::write::sizing::latest_slices_by_partition(table).await?;
+    let mut slices_by_partition: HashMap<String, Vec<crate::file_group::file_slice::FileSlice>> =
+        HashMap::new();
+    for slice in table.plan_file_slices_for_replace().await? {
+        slices_by_partition
+            .entry(slice.partition_path.clone())
+            .or_default()
+            .push(slice);
+    }
     let mut new_group_inserts: Vec<(String, String, String, Vec<u32>)> = Vec::new();
     for (partition, indices) in insert_indices_by_partition {
         let assignments = crate::write::sizing::assign_insert_buckets(
