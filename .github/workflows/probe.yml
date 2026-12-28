@@ -1,0 +1,29 @@
+name: Probe
+on: [push]
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.8'}
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: |
+          cd $RUNNER_TEMP && mkdir out && M=https://repo1.maven.org/maven2/org/apache
+          python -m venv a && a/bin/pip -q install pyspark==3.1.2 && python -m venv b && b/bin/pip -q install pyspark==3.5.5 setuptools
+          curl -sfLo h10.jar $M/hudi/hudi-spark3.1.2-bundle_2.12/0.10.1/hudi-spark3.1.2-bundle_2.12-0.10.1.jar
+          curl -sfLo avro.jar $M/spark/spark-avro_2.12/3.1.2/spark-avro_2.12-3.1.2.jar
+          curl -sfLo h15.jar $M/hudi/hudi-spark3.5-bundle_2.12/0.15.0/hudi-spark3.5-bundle_2.12-0.15.0.jar
+          W=$GITHUB_WORKSPACE/crates/core/tests/zz/write.py; export JAVA_HOME=$JAVA_HOME_8_X64
+          PYSPARK_PYTHON=$PWD/a/bin/python PYSPARK_SUBMIT_ARGS="--jars h10.jar,avro.jar pyspark-shell" a/bin/python $W $PWD/out old 2>e1.txt || tail -40 e1.txt
+          PYSPARK_PYTHON=$PWD/b/bin/python PYSPARK_SUBMIT_ARGS="--jars h15.jar pyspark-shell" b/bin/python $W $PWD/out new 2>e2.txt || tail -40 e2.txt
+      - run: |
+          export OUT_1411=$RUNNER_TEMP/out
+          for v in before after; do
+            git worktree add -q --detach $RUNNER_TEMP/$v $([ $v = before ] && echo 5715a8f2aab75acf8c20d77e3b6c4de4b09eac55 || echo 93fedd91b97f7d457c158b15124a3ef948e3db32)
+            cp crates/core/tests/zz_probe.rs $RUNNER_TEMP/$v/crates/core/tests/
+            sed -i -E 's/^(pub\(crate\) )?mod selector;/pub mod selector;/' $RUNNER_TEMP/$v/crates/core/src/timeline/mod.rs
+            (cd $RUNNER_TEMP/$v && WHO=$v CARGO_TARGET_DIR=$RUNNER_TEMP/target-$v cargo test -p hudi-core --no-default-features --test zz_probe -- --nocapture)
+          done
