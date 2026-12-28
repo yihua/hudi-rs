@@ -495,7 +495,7 @@ pub(crate) async fn delete_fencing_files(
 /// Together these refuse a second writer without a cross-process lock. A
 /// write that finds another write's instant pending with a live heartbeat
 /// does not roll it back (see `rollback_failed_writes`), and each write lists
-/// the timeline again once its own fencing files are stored, so of two writes
+/// the timeline again once its own requested file is stored, so of two writes
 /// that overlap, at least one sees the other and fails before it writes a data
 /// file.
 pub(crate) struct WriteFence {
@@ -612,17 +612,20 @@ impl WriteFence {
             .as_ref()
             .ok()
             .and_then(|listing| self.other_writer(listing, instant, &action));
-        let refusal = match &other {
-            Some(other) => Some((other.refusal(instant), other.same_instant_time)),
-            None => [&claimed, &inflight]
-                .into_iter()
-                .filter_map(|stored| stored.as_ref().err())
-                .find_map(|error| same_instant_time_conflict(instant, error))
-                .map(|refusal| (refusal, true)),
-        };
-        let Some((refusal, same_instant_time)) = refusal else {
-            claimed.and(inflight).and(listing.map(|_| ()))?;
-            return Ok(());
+        let taken = [&claimed, &inflight]
+            .into_iter()
+            .filter_map(|stored| stored.as_ref().err())
+            .find_map(|error| same_instant_time_conflict(instant, error));
+        let (refusal, same_instant_time) = match (other, taken) {
+            (Some(other), taken) => (
+                other.refusal(instant),
+                other.same_instant_time || taken.is_some(),
+            ),
+            (None, Some(refusal)) => (refusal, true),
+            (None, None) => {
+                claimed.and(inflight).and(listing.map(|_| ()))?;
+                return Ok(());
+            }
         };
         if same_instant_time && started {
             self.heartbeats.release(instant);
@@ -1822,6 +1825,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A write that loses the metadata commit's fencing file to another write
+    /// of its instant time leaves that write the heartbeat, also when that write
+    /// started after the listing and the conflict reported is a third write's.
+    #[tokio::test]
+    async fn test_fence_leaves_the_heartbeat_of_a_write_that_took_the_metadata_commit() {
+        use futures::FutureExt;
+        const T: &str = "20260101000000500";
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = crate::table::Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_metadata_table_enabled(true)
+            .create()
+            .await
+            .unwrap();
+        let hoodie = dir.path().join(".hoodie");
+        std::fs::write(
+            hoodie.join("timeline/20260101000000100_20260101000000200.commit"),
+            b"",
+        )
+        .unwrap();
+        let others = [
+            hoodie.join(format!("timeline/{T}.replacecommit.requested")),
+            hoodie.join(format!(
+                "metadata/.hoodie/timeline/{T}.deltacommit.requested"
+            )),
+        ];
+        let files = others.clone();
+        let storage = table.file_system_view.storage.clone();
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            storage.object_store.clone(),
+            |path| path.as_ref().ends_with(".deltacommit.requested"),
+            async move {
+                // The listing beside this put ends first.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                for file in files {
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, b"").unwrap();
+                }
+            }
+            .boxed(),
+        );
+        table.file_system_view.storage = Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store,
+            storage.hudi_configs.clone(),
+        );
+        let lock = lock::lock_provider_for(&table).lock().await.unwrap();
+        let error = WriteFence::new(&table, true)
+            .unwrap()
+            .fence(T, Action::Commit, Vec::new(), Vec::new(), lock)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("commit 20260101000000100"),
+            "{error}"
+        );
+        assert!(!table.heartbeats.runs_unscoped(T));
+        assert!(hoodie.join(format!(".heartbeat/{T}")).exists());
+        assert!(others.iter().all(|file| file.exists()));
+        assert!(
+            !hoodie
+                .join(format!("timeline/{T}.commit.requested"))
+                .exists()
+        );
     }
 
     /// Two writers fencing the same instant: the second must get a conflict,

@@ -5754,8 +5754,8 @@ async fn test_start_commit_refuses_another_live_writer() {
 }
 
 /// A writer that fences an instant between `start_commit`'s timeline listing
-/// and its requested file is found once `start_commit`'s fencing files are
-/// stored: the start fails and removes its fencing files and heartbeat.
+/// and its requested file is found once `start_commit`'s own is stored: the
+/// start fails and removes its fencing files and heartbeat.
 #[tokio::test]
 async fn test_start_commit_refuses_a_writer_found_after_fencing() {
     let dir = tempfile::tempdir().unwrap();
@@ -5984,12 +5984,11 @@ async fn test_start_commit_passes_over_a_failed_instant() {
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
 }
 
-/// A clone that completes an open instant of the handle while `start_commit`
-/// is between its fencing files and its second timeline listing does not
-/// refuse the start: nothing is planned yet, so a completed write is not
-/// another writer to it.
+/// Another process that completes an instant between `start_commit`'s requested
+/// file and its second timeline listing does not refuse the start: nothing is
+/// planned yet, so a completed write is not another writer to it.
 #[tokio::test]
-async fn test_start_commit_beside_a_clone_completing_an_instant() {
+async fn test_start_commit_beside_a_process_completing_an_instant() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), false).await;
     let first = table
@@ -5997,7 +5996,7 @@ async fn test_start_commit_beside_a_clone_completing_an_instant() {
         .await
         .unwrap();
     let status = stage(&table, &first, "sf", "group-0", &[("a", 1)]).await;
-    let mut clone = table.clone();
+    let mut other = other_process(dir.path()).await;
     let (committed, timeline) = (first.clone(), dir.path().join(".hoodie/timeline"));
     // The listing after the new instant's requested file is stored.
     let fenced = move |prefix: &object_store::path::Path| {
@@ -6011,24 +6010,19 @@ async fn test_start_commit_beside_a_clone_completing_an_instant() {
                 .count()
                 == 2
     };
-    let committing = Arc::new(std::sync::Mutex::new(None));
-    let slot = committing.clone();
     let store = BeforeRequestStore::before_list(
         table.file_system_view.storage.object_store.clone(),
         fenced,
         Box::pin(async move {
-            // It waits for the table lock, which the start holds as it lists.
-            let commit = tokio::spawn(async move {
-                clone
-                    .commit(
-                        &committed,
-                        vec![status],
-                        &schema(),
-                        &CommitOptions::default(),
-                    )
-                    .await
-            });
-            *slot.lock().unwrap() = Some(commit);
+            other
+                .commit(
+                    &committed,
+                    vec![status],
+                    &schema(),
+                    &CommitOptions::default(),
+                )
+                .await
+                .unwrap();
         }),
     );
     set_store(&mut table, store.clone());
@@ -6037,8 +6031,6 @@ async fn test_start_commit_beside_a_clone_completing_an_instant() {
         .await
         .unwrap();
     assert!(!store.is_armed());
-    let commit = committing.lock().unwrap().take().unwrap();
-    commit.await.unwrap().unwrap();
     assert_eq!(completed_files(dir.path(), &first).len(), 1);
     assert_eq!(table.pending_commits().await.unwrap(), [second.as_str()]);
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
