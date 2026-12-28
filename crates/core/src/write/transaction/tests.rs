@@ -7265,3 +7265,69 @@ async fn test_commit_schema_changed_after_first_check_refused() {
         assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
     }
 }
+
+/// A writer that does not see the heartbeat of a running write rolls that write
+/// back, and stops after it has completed: every later write refuses the
+/// rollback it leaves. The error names the files to delete, and warns of the
+/// engines that would finish the rollback. Once they are deleted, writes go on
+/// and no row is lost.
+#[tokio::test]
+async fn test_a_pending_rollback_of_a_completed_write_says_how_to_keep_its_rows() {
+    for metadata in [true, false] {
+        let ctx = format!("metadata table: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let mut other = other_process(dir.path()).await;
+        let store = FaultyPutStore::new(
+            other.file_system_view.storage.object_store.clone(),
+            PutFault::NotLanded,
+            |path| path.as_ref().ends_with(".rollback.inflight"),
+        );
+        set_store(&mut other, store);
+        let heartbeats = dir.path().join(".hoodie/.heartbeat");
+        let stops = async move {
+            std::fs::remove_dir_all(heartbeats).unwrap();
+            other.append([batch("la", &[("o", 5)])]).await.unwrap_err();
+        };
+        let store = BeforeRequestStore::before_put(
+            table.file_system_view.storage.object_store.clone(),
+            |path| {
+                let path = path.as_ref();
+                path.contains("/.hoodie/timeline/") && path.ends_with(".commit")
+            },
+            stops.boxed(),
+        );
+        set_store(&mut table, store.clone());
+        let completed = table.append([batch("sf", &[("a", 1)])]).await.unwrap();
+        assert!(!store.is_armed(), "{ctx}");
+        let completed = completed.requested_time.unwrap();
+
+        let mut next = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let error = next.append([batch("sf", &[("b", 2)])]).await.unwrap_err();
+        let timeline = dir.path().join(".hoodie/timeline");
+        let rollback = std::fs::read_dir(&timeline)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find(|name| name.ends_with(".rollback.requested"))
+            .unwrap();
+        let instant = rollback.trim_end_matches(".rollback.requested");
+        assert!(
+            matches!(&error, CoreError::Unsupported(message)
+            if message.contains(&format!("deletes the rows of {completed}"))
+                && message.contains("Do not write with Spark")
+                && message.contains(&format!(
+                    "{rollback} and {instant}.rollback.inflight in .hoodie/timeline"
+                ))),
+            "{ctx}: {error}"
+        );
+        assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]), "{ctx}");
+
+        std::fs::remove_file(timeline.join(&rollback)).unwrap();
+        next.append([batch("sf", &[("b", 2)])]).await.unwrap();
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 1), ("b", 2)]),
+            "{ctx}"
+        );
+    }
+}
