@@ -2227,7 +2227,7 @@ impl HudiTable {
     /// recorded. An instant that already completed keeps its commit and only has
     /// its markers deleted, if that commit holds the files of ``statuses``. Without
     /// statuses, only the ``HudiTable`` that started the instant can tell another
-    /// write's commit from its own.
+    /// write's commit from its own, and only when that commit is of another action.
     ///
     /// The table lock is in-process, so recommit an instant only once the writer
     /// that started it has stopped.
