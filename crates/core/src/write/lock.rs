@@ -226,6 +226,10 @@ pub(crate) fn ensure_supported_concurrency_options(
     )))
 }
 
+pub(crate) fn is_concurrency_setting(key: &str) -> bool {
+    matches!(key, CONCURRENCY_MODE_KEY | LOCK_PROVIDER_KEY)
+}
+
 pub(crate) fn is_supported_concurrency_setting(key: &str, value: &str) -> bool {
     match key {
         CONCURRENCY_MODE_KEY => value.eq_ignore_ascii_case(SINGLE_WRITER),

@@ -324,7 +324,7 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
     // The task gets its own handle: this one goes back to the caller, whose
     // next write must not see the compaction's half-built state.
     let options: Vec<(String, String)> = table
-        .hudi_options()
+        .options_for_reopen()
         .into_iter()
         .chain(table.storage_options())
         .collect();
@@ -343,7 +343,7 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
         .map(|storage| std::sync::Arc::downgrade(&storage.object_store));
     let handle = tokio::spawn(async move {
         // `options` are this table's resolved configs, so skip the conflict check against
-        // `hoodie.properties`; a persisted change since opening must not fail the compaction.
+        // `hoodie.properties`; a persisted change since opening must not fail the reopen.
         let mut builder = TableBuilder::from_base_uri(&task_base_path).with_options(options);
         if let Some(storage) = injected {
             builder = builder.with_shared_storage(storage);
@@ -1533,6 +1533,70 @@ mod tests {
             data_only(&snapshot(&table).await),
             vec![("a".into(), "sf".into(), 2, 11)]
         );
+    }
+
+    /// A background compaction follows a writer or reader setting that changed in
+    /// `hoodie.properties` since the handle was opened, unless the caller passed that setting.
+    #[tokio::test]
+    async fn test_async_compaction_follows_settings_stored_since_opening() {
+        let mode = "hoodie.write.concurrency.mode";
+        let version = "hoodie.read.file.group.reader.version";
+        let multi_writer = "OPTIMISTIC_CONCURRENCY_CONTROL";
+        for (key, stored, changed, passed, refused) in [
+            (mode, "SINGLE_WRITER", multi_writer, false, true),
+            (mode, "SINGLE_WRITER", multi_writer, true, false),
+            (version, "2", "1", false, true),
+            (version, "2", "1", true, false),
+            (version, "1", "2", false, false),
+        ] {
+            let case = format!("{key}: {stored} to {changed}, passed: {passed}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = mor_table(
+                dir.path(),
+                &[
+                    ("hoodie.datasource.compaction.async.enable", "true"),
+                    ("hoodie.compact.inline.max.delta.commits", "2"),
+                    (key, stored),
+                ],
+            )
+            .await;
+            if passed {
+                table = Table::new_with_options(dir.path().to_str().unwrap(), [(key, stored)])
+                    .await
+                    .unwrap();
+            }
+            table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+
+            let properties = dir.path().join(".hoodie/hoodie.properties");
+            let text = std::fs::read_to_string(&properties).unwrap();
+            let line = format!("{key}={stored}\n");
+            assert!(text.contains(&line), "{case}: {text}");
+            std::fs::write(
+                &properties,
+                text.replace(&line, &format!("{key}={changed}\n")),
+            )
+            .unwrap();
+            table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+
+            let result = table.await_compaction().await;
+            if refused {
+                let error = result.expect_err(&case);
+                assert!(
+                    error.to_string().contains(&format!("{key}={changed}")),
+                    "{case}: {error}"
+                );
+            } else {
+                assert!(
+                    result.unwrap_or_else(|e| panic!("{case}: {e}")).is_some(),
+                    "{case}"
+                );
+            }
+            assert_eq!(
+                completed_commits(dir.path()).len(),
+                usize::from(!refused),
+                "{case}"
+            );
+        }
     }
 
     /// Compaction of a Lance table is refused before it schedules anything, so

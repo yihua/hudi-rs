@@ -72,7 +72,7 @@ use crate::statistics::BaseFileColumnStats;
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
-use crate::table::builder::TableBuilder;
+use crate::table::builder::{OptionResolver, TableBuilder};
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
 use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
@@ -101,6 +101,8 @@ use url::Url;
 pub struct Table {
     /// Resolved Hudi configs: user options, `hoodie.properties`, and `hudi-defaults.conf`.
     pub hudi_configs: Arc<HudiConfigs>,
+    /// The writer and reader settings among the options the caller passed.
+    passed_caller_settings: Arc<HashSet<String>>,
     /// Options for the storage backend, such as cloud credentials.
     pub storage_options: Arc<HashMap<String, String>>,
     /// The storage every other `Storage` of this table derives from, so they
@@ -211,6 +213,7 @@ impl Clone for Table {
     fn clone(&self) -> Self {
         Self {
             hudi_configs: self.hudi_configs.clone(),
+            passed_caller_settings: self.passed_caller_settings.clone(),
             storage_options: self.storage_options.clone(),
             storage: self.storage.clone(),
             timeline: self.timeline.clone(),
@@ -1286,6 +1289,16 @@ impl Table {
     /// A copy of the resolved Hudi configs as key-value pairs.
     pub fn hudi_options(&self) -> HashMap<String, String> {
         self.hudi_configs.as_options()
+    }
+
+    /// The Hudi options to reopen this table with. Writer and reader settings are left out
+    /// unless the caller passed them, since a passed one replaces the value stored by then.
+    pub(crate) fn options_for_reopen(&self) -> HashMap<String, String> {
+        let mut options = self.hudi_options();
+        options.retain(|key, _| {
+            !OptionResolver::is_caller_setting(key) || self.passed_caller_settings.contains(key)
+        });
+        options
     }
 
     /// A copy of the storage options as key-value pairs.

@@ -378,7 +378,9 @@ commits since the latest compaction reach
 `hoodie.datasource.compaction.async.enable` compacts on a background task with
 its own table handle while writes continue (`Table::await_compaction` waits for
 it). The background task takes the table lock only for its two critical
-sections like any write.
+sections like any write. It reopens the table with the handle's options, but of
+the settings that describe the writer or reader it passes on only those the
+caller gave, so one changed in `hoodie.properties` since then applies.
 
 The plan is built under the table lock: a delta commit completing between the
 listing and the minting would complete below the compaction instant and stay
