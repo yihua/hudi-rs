@@ -75,7 +75,6 @@ pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::str::FromStr;
 
 use crate::Result;
 use crate::error::CoreError;
@@ -408,105 +407,60 @@ pub(crate) async fn fence_timeline_instant(
     requested_bytes: Vec<u8>,
     inflight_bytes: Vec<u8>,
 ) -> Result<()> {
-    fence_timeline_instant_and(
-        storage,
-        timeline_dir,
-        timestamp,
-        action,
-        requested_bytes,
-        inflight_bytes,
-        async { Ok(()) },
-    )
-    .await
-}
-
-/// [`fence_timeline_instant`], running `beside` once the requested file is
-/// stored, while the inflight file is.
-pub(crate) async fn fence_timeline_instant_and(
-    storage: &Storage,
-    timeline_dir: &str,
-    timestamp: &str,
-    action: Action,
-    requested_bytes: Vec<u8>,
-    inflight_bytes: Vec<u8>,
-    beside: impl Future<Output = Result<()>>,
-) -> Result<()> {
-    store_fencing_files(
-        storage,
-        timeline_dir,
-        timestamp,
-        action,
-        requested_bytes,
-        inflight_bytes,
-        beside,
-    )
-    .await
-    .map_err(|failure| match failure.error {
+    let conflict = |error| match error {
         CoreError::Storage(error @ StorageError::AlreadyExists(..)) => instant_conflict(error),
         error => error,
-    })
+    };
+    let (inflight, ()) = store_fencing_files(
+        storage,
+        timeline_dir,
+        timestamp,
+        action,
+        requested_bytes,
+        inflight_bytes,
+        async {},
+    )
+    .await
+    .map_err(conflict)?;
+    inflight.map_err(conflict)
 }
 
-/// Why [`store_fencing_files`] failed, and whether it had stored the
-/// requested file.
-struct FencingFailure {
-    error: CoreError,
-    requested_stored: bool,
-}
-
-async fn store_fencing_files(
+/// Store the requested file, then the inflight file while `beside` runs.
+/// Fails only when the requested file is not known to be stored; otherwise
+/// both are run to the end, so no put is dropped in flight, and both results
+/// are returned.
+async fn store_fencing_files<T>(
     storage: &Storage,
     timeline_dir: &str,
     timestamp: &str,
     action: Action,
     requested_bytes: Vec<u8>,
     inflight_bytes: Vec<u8>,
-    beside: impl Future<Output = Result<()>>,
-) -> std::result::Result<(), FencingFailure> {
-    let failed = |requested_stored| {
-        move |error: CoreError| FencingFailure {
-            error,
-            requested_stored,
-        }
-    };
-    let requested = Instant::from_str(&format!("{}.{}.requested", timestamp, action.as_ref()))
-        .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))
-        .map_err(failed(false))?;
-    let inflight = if action == Action::Commit {
-        Instant::from_str(&format!("{timestamp}.inflight"))
-    } else {
-        Instant::from_str(&format!("{}.{}.inflight", timestamp, action.as_ref()))
-    }
-    .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))
-    .map_err(failed(false))?;
-    let requested_path = requested
-        .relative_path_with_base(timeline_dir)
-        .map_err(failed(false))?;
-    let inflight_path = inflight
-        .relative_path_with_base(timeline_dir)
-        .map_err(failed(false))?;
-
+    beside: impl Future<Output = T>,
+) -> Result<(Result<()>, T)> {
+    let [requested, inflight] =
+        fencing_file_names(timestamp, &action).map(|name| format!("{timeline_dir}/{name}"));
     // Create-if-absent: a second writer minting the same instant must surface
     // as a conflict here, not silently share (and later clobber) the instant.
     storage
-        .put_file_if_absent(&requested_path, requested_bytes)
-        .await
-        .map_err(|e| failed(false)(e.into()))?;
-    // Both are awaited before a failure is reported, so neither put is
-    // dropped in flight to land behind a later rollback.
+        .put_file_if_absent(&requested, requested_bytes)
+        .await?;
     let (inflight, beside) = futures::join!(
-        storage.put_file_if_absent(&inflight_path, inflight_bytes),
+        storage.put_file_if_absent(&inflight, inflight_bytes),
         beside
     );
-    // A metadata table fencing file another writer stored says it holds the
-    // instant time, whatever became of the inflight put.
-    match beside {
-        Err(error) if is_fencing_file_taken(&error) => Err(failed(true)(error)),
-        beside => {
-            inflight.map_err(|e| failed(true)(e.into()))?;
-            beside.map_err(failed(true))
-        }
-    }
+    Ok((inflight.map_err(CoreError::from), beside))
+}
+
+/// The names of the requested and inflight files of `action` at `instant`.
+pub(crate) fn fencing_file_names(instant: &str, action: &Action) -> [String; 2] {
+    let requested = format!("{instant}.{}.requested", action.as_ref());
+    let inflight = if *action == Action::Commit {
+        format!("{instant}.inflight")
+    } else {
+        format!("{instant}.{}.inflight", action.as_ref())
+    };
+    [requested, inflight]
 }
 
 /// Whether `error` says another writer stored a fencing file first: the
@@ -526,14 +480,11 @@ pub(crate) async fn delete_fencing_files(
     instant: &str,
     action: Action,
 ) -> Result<()> {
-    let requested = format!("{timeline_dir}/{instant}.{}.requested", action.as_ref());
-    let inflight = if action == Action::Commit {
-        format!("{timeline_dir}/{instant}.inflight")
-    } else {
-        format!("{timeline_dir}/{instant}.{}.inflight", action.as_ref())
-    };
-    storage.delete_file(&requested).await?;
-    storage.delete_file(&inflight).await?;
+    for name in fencing_file_names(instant, &action) {
+        storage
+            .delete_file(&format!("{timeline_dir}/{name}"))
+            .await?;
+    }
     Ok(())
 }
 
@@ -601,13 +552,16 @@ impl WriteFence {
         })
     }
 
-    /// Start the heartbeat of `instant`, store its fencing files as
-    /// [`fence_timeline_instant_and`] does with `beside`, release
-    /// `critical_section`, then refuse the write if the timeline shows another
-    /// writer, removing the fencing files again.
+    /// Start the heartbeat of `instant` and store its fencing files, the
+    /// metadata delta commit's among them, then release `critical_section` and
+    /// refuse the write if the timeline shows another writer. A refused write
+    /// removes the files it stored; one that fails otherwise leaves them for the
+    /// next write to roll back.
     ///
     /// The heartbeat goes first, as in Java's `startCommit`, so a writer that
-    /// sees the pending instant also sees its heartbeat.
+    /// sees the pending instant also sees its heartbeat. The timeline is listed
+    /// only once the requested file is stored: of two writes that do so, one
+    /// sees the other.
     pub(crate) async fn fence(
         self,
         instant: &str,
@@ -615,7 +569,6 @@ impl WriteFence {
         requested_bytes: Vec<u8>,
         inflight_bytes: Vec<u8>,
         critical_section: lock::LockLease,
-        beside: impl Future<Output = Result<()>>,
     ) -> Result<()> {
         let started = self
             .heartbeats
@@ -626,65 +579,95 @@ impl WriteFence {
                 self.scope.clone(),
             )
             .await?;
-        if let Err(failure) = store_fencing_files(
+        let stored = store_fencing_files(
             self.storage.as_ref(),
             &self.timeline_dir,
             instant,
             action.clone(),
             requested_bytes,
             inflight_bytes,
-            beside,
+            async {
+                futures::join!(
+                    self.claim_metadata_commit(instant),
+                    rollback::list_timeline(self.storage.as_ref(), &self.timeline_dir)
+                )
+            },
         )
-        .await
-        {
-            let Some(conflict) = same_instant_time_conflict(instant, &failure.error) else {
-                return Err(failure.error);
-            };
-            // The heartbeat, named by the instant time alone, is the other
-            // writer's too; only the files this write stored are its own.
-            if started {
-                self.heartbeats.release(instant);
-            }
-            if failure.requested_stored
-                && let Err(error) =
-                    delete_fencing_files(self.storage.as_ref(), &self.timeline_dir, instant, action)
-                        .await
-            {
-                log::warn!(
-                    "removing the fencing files of refused instant {instant} failed: {error}"
-                );
-            }
-            return Err(conflict);
-        }
+        .await;
         drop(critical_section);
-        self.refuse_other_writer(instant, action, started).await
+        let (inflight, ((claim, claimed), listing)) = match stored {
+            Ok(stored) => stored,
+            Err(error) => {
+                let Some(conflict) = same_instant_time_conflict(instant, &error) else {
+                    return Err(error);
+                };
+                // The requested file and the heartbeat may be another writer's.
+                if started {
+                    self.heartbeats.release(instant);
+                }
+                return Err(conflict);
+            }
+        };
+        let other = listing
+            .as_ref()
+            .ok()
+            .and_then(|listing| self.other_writer(listing, instant, &action));
+        let refusal = match &other {
+            Some(other) => Some((other.refusal(instant), other.same_instant_time)),
+            None => [&claimed, &inflight]
+                .into_iter()
+                .filter_map(|stored| stored.as_ref().err())
+                .find_map(|error| same_instant_time_conflict(instant, error))
+                .map(|refusal| (refusal, true)),
+        };
+        let Some((refusal, same_instant_time)) = refusal else {
+            claimed.and(inflight).and(listing.map(|_| ()))?;
+            return Ok(());
+        };
+        if same_instant_time && started {
+            self.heartbeats.release(instant);
+        }
+        self.unfence(instant, action, claim).await;
+        Err(refusal)
     }
 
-    /// Refuse the write of `instant`, whose fencing files are stored, if the
-    /// timeline shows another writer, removing those fencing files again.
-    /// `started` says whether the write started the instant's heartbeat; it
-    /// is left to the other writer when that writer holds the same instant
-    /// time.
+    /// Store the fencing files of the metadata delta commit, if the write
+    /// fences them with its instant.
+    async fn claim_metadata_commit(&self, instant: &str) -> (MetadataClaim, Result<()>) {
+        if !self.fences_metadata_commit {
+            return (MetadataClaim::None, Ok(()));
+        }
+        match metadata::store_metadata_fencing_files(self.storage.as_ref(), instant).await {
+            // The requested file is this write's, so an inflight file already
+            // there is its own put, retried after its answer was lost.
+            Ok(Ok(()) | Err(CoreError::Storage(StorageError::AlreadyExists(..)))) => {
+                (MetadataClaim::Stored, Ok(()))
+            }
+            Ok(Err(error)) => (MetadataClaim::Stored, Err(error)),
+            Err(error) => (MetadataClaim::Unproven, Err(error)),
+        }
+    }
+
+    /// Refuse the write of `instant`, whose fencing files are stored, if
+    /// `listing`, taken since its requested file was, shows another writer,
+    /// removing those fencing files again. `started` says whether the write
+    /// started the instant's heartbeat; it is left to the other writer when
+    /// that writer holds the same instant time.
     pub(crate) async fn refuse_other_writer(
         &self,
+        listing: &rollback::TimelineListing,
         instant: &str,
         action: Action,
         started: bool,
     ) -> Result<()> {
-        let Some(conflict) = self.find_other_writer(instant, &action).await? else {
+        let Some(conflict) = self.other_writer(listing, instant, &action) else {
             return Ok(());
         };
         if conflict.same_instant_time && started {
             self.heartbeats.release(instant);
         }
-        if let Err(error) = self.unfence(instant, action).await {
-            log::warn!("removing the fencing files of refused instant {instant} failed: {error}");
-        }
-        Err(CoreError::instant_lost(format!(
-            "instant {instant} was not committed because {}; the table takes one writer at a \
-             time",
-            conflict.description
-        )))
+        self.unfence(instant, action, MetadataClaim::None).await;
+        Err(conflict.refusal(instant))
     }
 
     /// Another writer's instant on the timeline as listed now: a pending data
@@ -692,12 +675,12 @@ impl WriteFence {
     /// plan did not see. A compaction is a table service, not a writer. An
     /// instant of another action at this write's own instant time is another
     /// writer's too.
-    async fn find_other_writer(
+    fn other_writer(
         &self,
+        listing: &rollback::TimelineListing,
         instant: &str,
         action: &Action,
-    ) -> Result<Option<OtherWriter>> {
-        let listing = rollback::list_timeline(self.storage.as_ref(), &self.timeline_dir).await?;
+    ) -> Option<OtherWriter> {
         let is_write = |action: &str| matches!(action, "commit" | "deltacommit" | "replacecommit");
         let not_a_writer = |timestamp: &str| {
             self.staged_start.as_ref().is_some_and(|failed| {
@@ -725,10 +708,10 @@ impl WriteFence {
             .iter()
             .any(|(timestamp, _)| timestamp == instant);
         let conflict = |description: String| {
-            Ok(Some(OtherWriter {
+            Some(OtherWriter {
                 description,
                 same_instant_time,
-            }))
+            })
         };
         for pending in &listing.pending {
             if pending.timestamp != instant {
@@ -755,16 +738,58 @@ impl WriteFence {
                 "{action} {timestamp} of another writer completed after this write listed the \
                  timeline"
             )),
-            None => Ok(None),
+            None => None,
         }
     }
 
-    async fn unfence(&self, instant: &str, action: Action) -> Result<()> {
-        if self.fences_metadata_commit {
-            metadata::abort_metadata_commit(self.storage.as_ref(), instant).await?;
+    /// Remove the fencing files a refused write stored. A failure leaves them,
+    /// as a crash here would.
+    ///
+    /// The metadata delta commit's are named by the instant time alone. When
+    /// the write cannot tell whether the requested one is its own, it is
+    /// removed only once no write has a file at `instant`: every writer stores
+    /// a file on the data timeline before that one and removes it after.
+    async fn unfence(&self, instant: &str, action: Action, claim: MetadataClaim) {
+        let storage = self.storage.as_ref();
+        let removed = async {
+            if claim == MetadataClaim::Stored {
+                metadata::abort_metadata_commit(storage, instant).await?;
+            }
+            delete_fencing_files(storage, &self.timeline_dir, instant, action).await?;
+            if claim == MetadataClaim::Unproven
+                && !storage
+                    .list_files(Some(&self.timeline_dir))
+                    .await?
+                    .iter()
+                    .any(|file| is_at_instant(&file.name, instant))
+                && !metadata::is_metadata_commit_completed(storage, instant).await?
+            {
+                metadata::abort_metadata_commit(storage, instant).await?;
+            }
+            Ok::<_, CoreError>(())
+        };
+        if let Err(error) = removed.await {
+            log::warn!("removing the fencing files of refused instant {instant} failed: {error}");
         }
-        delete_fencing_files(self.storage.as_ref(), &self.timeline_dir, instant, action).await
     }
+}
+
+/// What a write knows of the metadata delta commit's requested file at its
+/// instant time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetadataClaim {
+    /// It did not try to store one.
+    None,
+    /// Its put succeeded.
+    Stored,
+    /// Its put failed: the file may be missing, its own, or another writer's.
+    Unproven,
+}
+
+/// Whether the timeline file `name` belongs to an instant at `instant`.
+pub(crate) fn is_at_instant(name: &str, instant: &str) -> bool {
+    name.strip_prefix(instant)
+        .is_some_and(|rest| rest.starts_with(['.', '_']))
 }
 
 /// The refusal of a write that lost a fencing file of `instant` to another
@@ -779,12 +804,22 @@ pub(crate) fn same_instant_time_conflict(instant: &str, error: &CoreError) -> Op
     })
 }
 
-/// Another writer [`WriteFence::find_other_writer`] found.
+/// Another writer [`WriteFence::other_writer`] found.
 struct OtherWriter {
     description: String,
     /// Whether the timeline holds another instant at this write's instant
     /// time, which then holds its heartbeat too.
     same_instant_time: bool,
+}
+
+impl OtherWriter {
+    fn refusal(&self, instant: &str) -> CoreError {
+        CoreError::instant_lost(format!(
+            "instant {instant} was not committed because {}; the table takes one writer at a \
+             time",
+            self.description
+        ))
+    }
 }
 
 fn instant_conflict(error: StorageError) -> CoreError {
@@ -1494,25 +1529,33 @@ pub(crate) async fn complete_updated_write(
     let commit_bytes_for_put = commit_bytes.clone();
     let completion_task = tokio::spawn(async move {
         let result = async {
-            let metadata_commit = if fences_metadata_commit || fenced_with_instant {
-                metadata::complete_metadata_commit(
-                    task_storage.as_ref(),
-                    &instant_owned,
-                    mdt_stats,
-                    &timezone,
-                )
-                .await
-            } else if task_table.is_metadata_table_enabled() {
-                metadata::write_metadata_commit(
-                    task_storage.as_ref(),
-                    &instant_owned,
-                    mdt_stats,
-                    &timezone,
-                )
-                .await
-            } else {
-                Ok(())
+            // The listing the last check below reads is taken beside the metadata
+            // commit, which nothing in that check depends on.
+            let metadata_commit = async {
+                if fences_metadata_commit || fenced_with_instant {
+                    metadata::complete_metadata_commit(
+                        task_storage.as_ref(),
+                        &instant_owned,
+                        mdt_stats,
+                        &timezone,
+                    )
+                    .await
+                } else if task_table.is_metadata_table_enabled() {
+                    metadata::write_metadata_commit(
+                        task_storage.as_ref(),
+                        &instant_owned,
+                        mdt_stats,
+                        &timezone,
+                    )
+                    .await
+                } else {
+                    Ok(())
+                }
             };
+            let (metadata_commit, listed) = futures::join!(
+                metadata_commit,
+                transaction::list_for_last_check(&task_table, &action)
+            );
             if let Err(error) = metadata_commit {
                 for path in &written_paths_owned {
                     let _ = task_storage.delete_file(path).await;
@@ -1529,6 +1572,7 @@ pub(crate) async fn complete_updated_write(
                 &instant_owned,
                 &action,
                 &written_paths_owned,
+                listed,
             )
             .await?;
             let completed =
@@ -1702,7 +1746,7 @@ mod tests {
     /// another writer's. With one at `T`, the heartbeat is shared whichever
     /// conflict is reported, as when an earlier pending write is reported.
     #[tokio::test]
-    async fn test_find_other_writer_at_the_same_instant_time() {
+    async fn test_other_writer_at_the_same_instant_time() {
         use crate::config::table::TableTypeValue::{CopyOnWrite, MergeOnRead};
         const T: &str = "20260101000000500";
         const EARLIER: &str = "20260101000000100";
@@ -1770,7 +1814,10 @@ mod tests {
             for name in own.iter().map(String::as_str).chain(others.iter().copied()) {
                 std::fs::write(timeline.join(name), b"").unwrap();
             }
-            let found = fence.find_other_writer(T, &action).await.unwrap();
+            let listing = rollback::list_timeline(fence.storage.as_ref(), &fence.timeline_dir)
+                .await
+                .unwrap();
+            let found = fence.other_writer(&listing, T, &action);
             match conflict {
                 None => assert!(found.is_none(), "{case}"),
                 Some(expected) => {
@@ -1784,48 +1831,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A metadata table fencing file another writer stored first is reported,
-    /// so the write knows it lost its instant time, even when its inflight put
-    /// failed too.
-    #[tokio::test]
-    async fn test_store_fencing_files_reports_a_lost_metadata_fencing_file() {
-        use crate::storage::error::StorageError;
-        use crate::storage::fault::{FaultyPutStore, PutFault};
-        let dir = tempfile::tempdir().unwrap();
-        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
-        let local = Storage::new_with_base_url(base_url.clone()).unwrap();
-        let store = FaultyPutStore::new(local.object_store.clone(), PutFault::NotLanded, |path| {
-            path.as_ref().ends_with(".inflight")
-        });
-        let storage = Storage::new_with_object_store(base_url, store, local.hudi_configs.clone());
-        let failure = store_fencing_files(
-            &storage,
-            ".hoodie/timeline",
-            "20260101000000000",
-            Action::Commit,
-            Vec::new(),
-            Vec::new(),
-            async {
-                Err(CoreError::Storage(StorageError::AlreadyExists(
-                    "metadata requested file".to_string(),
-                    "stored by another writer".into(),
-                )))
-            },
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(
-            matches!(
-                failure.error,
-                CoreError::Storage(StorageError::AlreadyExists(..))
-            ),
-            "{}",
-            failure.error
-        );
-        assert!(failure.requested_stored);
     }
 
     /// Two writers fencing the same instant: the second must get a conflict,

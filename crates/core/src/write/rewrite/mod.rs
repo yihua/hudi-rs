@@ -139,7 +139,6 @@ async fn begin_instant(
     action: Action,
     requested_bytes: Vec<u8>,
 ) -> Result<(String, Fencing)> {
-    let storage = table.file_system_view.storage.clone();
     let inflight_bytes =
         crate::write::inflight_commit_metadata_bytes(operation, is_layout_two(table))?;
     let fences_metadata_commit = crate::write::metadata::fences_metadata_commit_with_instant(table);
@@ -159,13 +158,6 @@ async fn begin_instant(
                 requested_bytes,
                 inflight_bytes,
                 critical_section,
-                async {
-                    if fences_metadata_commit {
-                        crate::write::metadata::fence_metadata_commit(storage.as_ref(), &fenced)
-                            .await?;
-                    }
-                    Ok(())
-                },
             )
             .await
     });
