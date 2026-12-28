@@ -194,7 +194,8 @@ pub(super) fn ensure_merging_reader_version(table: &Table, operation: &str) -> R
             Err(CoreError::Unsupported(format!(
                 "{operation} on a MERGE_ON_READ table does not support {}=1: that reader \
                  ignores _hoodie_is_deleted and the record merge mode, so wrong rows would \
-                 be written. Unset it or set it to 2",
+                 be written. Pass the option {}=2",
+                key.as_ref(),
                 key.as_ref()
             )))
         }

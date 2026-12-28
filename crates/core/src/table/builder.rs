@@ -43,6 +43,7 @@ use crate::table::validation::validate_configs;
 use crate::timeline::Timeline;
 use crate::timeline::loader::{PrelistedTimeline, layout_two_active_timeline_dir};
 use crate::util::collection::extend_if_absent;
+use crate::write::lock::is_supported_concurrency_setting;
 
 /// Builder that opens an existing [`Table`] with options.
 ///
@@ -65,7 +66,8 @@ pub struct TableBuilder {
 enum ConflictCheck {
     /// Reject user options that conflict with values in `hoodie.properties`.
     Enforce,
-    /// Skip conflict validation; persisted properties take precedence.
+    /// Skip conflict validation; persisted properties take precedence, except those
+    /// [`OptionResolver::is_overridden`] names.
     Skip,
 }
 
@@ -388,7 +390,10 @@ impl OptionResolver {
     /// Resolve all options by combining the ones from hoodie.properties, user-provided options,
     /// env vars, and global Hudi configs. The precedence order is as follows:
     ///
-    /// 1. hoodie.properties, except a base path stored there, which is ignored
+    /// 1. hoodie.properties, except a base path stored there, which is ignored, and the
+    ///    settings of a single writer or reader, which a user-provided option replaces:
+    ///    `hoodie.read.file.group.reader.version`, and `hoodie.write.concurrency.mode` and
+    ///    `hoodie.write.lock.provider` when the option's value is one that writes support
     /// 2. User-provided options
     ///    - Explicit Hudi options provided by the user
     ///    - Generic options provided by the user
@@ -563,6 +568,7 @@ impl OptionResolver {
         // The path the caller opened is the base path. A stored one would send
         // every later read and write to whatever table it names.
         table_properties.remove(HudiTableConfig::BasePath.as_ref());
+        table_properties.retain(|key, _| !Self::is_overridden(key, options));
 
         if conflict_check == ConflictCheck::Enforce {
             Self::validate_no_conflicts_with_table_properties(options, &table_properties)?;
@@ -572,6 +578,13 @@ impl OptionResolver {
         options.extend(table_properties);
 
         Ok(())
+    }
+
+    fn is_overridden(key: &str, options: &HashMap<String, String>) -> bool {
+        options.get(key).is_some_and(|value| {
+            key == HudiReadConfig::FileGroupReaderVersion.as_ref()
+                || is_supported_concurrency_setting(key, value)
+        })
     }
 
     /// Persisted metadata table keys that `HudiTableConfig` does not model, such as
@@ -1131,6 +1144,29 @@ mod tests {
 
         assert_eq!(options["hoodie.table.type"], "COPY_ON_WRITE");
         assert_eq!(options["hoodie.base.path"], "/opened");
+    }
+
+    #[test]
+    fn test_caller_settings_replace_persisted_ones() {
+        let mode = "hoodie.write.concurrency.mode";
+        let version = HudiReadConfig::FileGroupReaderVersion.as_ref();
+        let persisted = map(&[(mode, "OPTIMISTIC_CONCURRENCY_CONTROL"), (version, "1")]);
+
+        for check in [ConflictCheck::Enforce, ConflictCheck::Skip] {
+            for user in [
+                map(&[(mode, "single_writer"), (version, "2")]),
+                map(&[(mode, "SINGLE_WRITER"), (version, "x")]),
+            ] {
+                let mut options = user.clone();
+                OptionResolver::merge_table_properties(&mut options, persisted.clone(), check)
+                    .unwrap();
+                assert_eq!(options, user, "{check:?}");
+            }
+
+            let mut options = map(&[]);
+            OptionResolver::merge_table_properties(&mut options, persisted.clone(), check).unwrap();
+            assert_eq!(options, persisted, "{check:?}");
+        }
     }
 
     #[test]
@@ -1771,6 +1807,44 @@ mod tests {
 
         assert_eq!(resolver.hudi_options["hoodie.database.name"], "tmpdb");
         assert_eq!(resolver.hudi_options["hoodie.table.type"], "mor");
+    }
+
+    #[tokio::test]
+    #[serial(env_vars)]
+    async fn test_hudi_defaults_do_not_replace_persisted_caller_settings() {
+        let mode = "hoodie.write.concurrency.mode";
+        let version = HudiReadConfig::FileGroupReaderVersion.as_ref();
+        let conf_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            conf_dir.path().join("hudi-defaults.conf"),
+            format!("{mode}=SINGLE_WRITER\n{version}=2\n"),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".hoodie")).unwrap();
+        std::fs::write(
+            dir.path().join(".hoodie/hoodie.properties"),
+            format!(
+                "hoodie.table.name=t\nhoodie.table.type=COPY_ON_WRITE\n\
+                 {mode}=OPTIMISTIC_CONCURRENCY_CONTROL\n{version}=1\n"
+            ),
+        )
+        .unwrap();
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        unsafe {
+            std::env::set_var(HUDI_CONF_DIR, conf_dir.path());
+        }
+        let mut resolver = OptionResolver::new_with_options(
+            dir.path().to_str().unwrap(),
+            [("hoodie.internal.skip.config.validation", "true")],
+        );
+        resolver.resolve_options().await.unwrap();
+
+        assert_eq!(
+            resolver.hudi_options[mode],
+            "OPTIMISTIC_CONCURRENCY_CONTROL"
+        );
+        assert_eq!(resolver.hudi_options[version], "1");
     }
 
     /// With validation skipped, a table whose properties lack or mangle the table name or type
