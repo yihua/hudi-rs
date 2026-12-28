@@ -315,13 +315,12 @@ async fn fence_commit(
     );
     let error = match stored.map_err(CoreError::from).and(listed) {
         Ok(files) => {
-            let own = [&requested, &inflight].map(|path| path.rsplit('/').next());
-            let other = files.iter().map(|file| file.name.as_str()).find(|name| {
-                name.strip_prefix(instant)
-                    .is_some_and(|rest| rest.starts_with(['.', '_']))
-                    && !own.contains(&Some(*name))
-            });
-            let Some(other) = other else {
+            let own = super::fencing_file_names(instant, action);
+            let Some(other) = files
+                .iter()
+                .map(|file| &file.name)
+                .find(|name| super::is_at_instant(name, instant) && !own.contains(name))
+            else {
                 return Ok(());
             };
             CoreError::instant_lost(format!("{other} is on the timeline"))
@@ -1400,58 +1399,85 @@ pub(crate) async fn ensure_committable(
 }
 
 /// Checked under the table lock right before a data write stores its
-/// completed instant, for a write verb as for a staged commit: the instant is
-/// still inflight, no pending rollback targets it, and its heartbeat has not
-/// expired. Another writer that judged its heartbeat expired may have rolled
-/// it back while it ran, or may do so now. On any of those refusals what it
-/// wrote to the metadata table is rolled back and `written_paths` are
-/// deleted, since a rollback planned from the markers before a file was
-/// stored does not delete it. A staged commit passes none and leaves its
-/// files to its caller's rollback. An instant another commit completed
-/// meanwhile is refused with its metadata table writes left as they are.
-/// Every refusal stops the instant's heartbeat, which guards nothing then. An action that is not a data write of the table, as a compaction
-/// completing as a `commit`, is not checked.
+/// completed instant, for a write verb as for a staged commit: both its
+/// fencing files are on the timeline, no other action has its instant time,
+/// no pending rollback targets it, and its heartbeat has not expired. Another
+/// writer that judged the write failed may have rolled it back while it ran,
+/// or may do so now. On any of those refusals what it wrote to the metadata
+/// table is rolled back and `written_paths` are deleted, since a rollback
+/// planned from the markers before a file was stored does not delete it. A
+/// staged commit passes none and leaves its files to its caller's rollback.
+///
+/// When no rollback is left to do so, as after another write completed at the
+/// instant time, a write verb then removes its own fencing files too, which
+/// would let a Java writer roll that write back. Everything is left as it is
+/// when the instant completed as this very action, or as any on a table with a
+/// metadata table, whose files at the instant time may be that commit's. Every
+/// refusal stops the instant's heartbeat, which guards nothing then. An action
+/// that is not a data write of the table, as a compaction completing as a
+/// `commit`, is not checked.
 pub(crate) async fn ensure_not_rolled_back(
     table: &Table,
     instant: &str,
     action: &Action,
     written_paths: &[String],
+    is_staged: bool,
 ) -> Result<()> {
     if !is_staged_action(table, action.as_ref()) {
         return Ok(());
     }
     let files = timeline_files(table).await?;
-    let refusal = match commit_state(table, &files, instant) {
-        CommitState::Completed => {
-            table.heartbeats.stop(instant).await;
-            return Err(CoreError::instant_lost(format!(
-                "instant {instant} was not committed because another commit completed it"
-            )));
-        }
-        CommitState::Other => "it is no longer inflight, so another writer rolled it back",
-        CommitState::Inflight(..) => {
-            if super::rollback::pending_rollback_targets(table, timeline_listing(&files))
-                .await?
-                .contains(instant)
-            {
-                "a pending rollback of another writer targets it"
-            } else if table.heartbeats.ensure_not_expired(instant).is_err() {
-                // Checked again here, as close to the completed instant's put
-                // as the lock allows: the critical section may have outlasted
-                // it since the check before the lock.
-                "its heartbeat expired, so another writer may roll it back"
-            } else {
-                return Ok(());
-            }
-        }
+    let own = super::fencing_file_names(instant, action);
+    let at_instant: Vec<&String> = files
+        .iter()
+        .map(|file| &file.name)
+        .filter(|name| super::is_at_instant(name, instant))
+        .collect();
+    let same_action = format!(".{}", action.as_ref());
+    let completed_prefix = format!("{instant}_");
+    if at_instant.iter().any(|name| {
+        name.starts_with(&completed_prefix)
+            && (table.is_metadata_table_enabled() || name.ends_with(&same_action))
+    }) {
+        table.heartbeats.stop(instant).await;
+        return Err(CoreError::instant_lost(format!(
+            "instant {instant} was not committed because another commit completed it"
+        )));
+    }
+    // Whether nothing else will remove the instant's fencing files.
+    let (refusal, unfences) = if at_instant.iter().any(|name| !own.contains(name)) {
+        ("another write has the same instant time", true)
+    } else if !own.iter().all(|name| at_instant.contains(&name)) {
+        (
+            "it is no longer inflight, so another writer rolled it back",
+            true,
+        )
+    } else if super::rollback::pending_rollback_targets(table, timeline_listing(&files))
+        .await?
+        .contains(instant)
+    {
+        ("a pending rollback of another writer targets it", false)
+    } else if table.heartbeats.ensure_not_expired(instant).is_err() {
+        // Checked again here, as close to the completed instant's put
+        // as the lock allows: the critical section may have outlasted
+        // it since the check before the lock.
+        (
+            "its heartbeat expired, so another writer may roll it back",
+            false,
+        )
+    } else {
+        return Ok(());
     };
     table.heartbeats.stop(instant).await;
     let storage = table.file_system_view.storage.as_ref();
-    for path in written_paths {
-        let _ = storage.delete_file(path).await;
-    }
+    let deleted = storage.delete_files(written_paths.to_vec()).await;
     if table.is_metadata_table_enabled() {
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
+    }
+    // A file that is still there needs the pending instant for a rollback to
+    // find it.
+    if unfences && !is_staged && deleted.is_ok() {
+        super::delete_fencing_files(storage, &timeline_dir(table), instant, action.clone()).await?;
     }
     Err(CoreError::instant_lost(format!(
         "instant {instant} was not committed because {refusal}"

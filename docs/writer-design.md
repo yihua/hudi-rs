@@ -185,14 +185,16 @@ finding another. On table version 8 and later:
     of this library in one process.
 - **Completion check.** In the complete section, right before it stores its
   completed instant, a write verb or staged commit lists the timeline and
-  fails with `WriteConflict` when its inflight file is gone or a pending
-  rollback targets it. It rolls back what it wrote to the metadata table, and
-  a write verb deletes the data files it stored, since a rollback planned from
-  the markers before a file was stored does not delete it; a staged commit
-  leaves its files to the caller's rollback. An instant another commit
-  completed meanwhile is refused too, with the metadata table left as that
-  commit wrote it. The check narrows the window rather than closing it:
-  completion and rollback in different processes are not mutually excluded.
+  fails with `WriteConflict` when one of its fencing files is gone, another
+  action has its instant time, or a pending rollback targets it. It rolls back
+  what it wrote to the metadata table, and a write verb deletes the data files
+  it stored, since a rollback planned from the markers before a file was
+  stored does not delete it; a staged commit leaves its files to the caller's
+  rollback. When no rollback targets it, a write verb then deletes its own
+  fencing files too. An instant another commit completed meanwhile is refused
+  as well; the metadata table is left as that commit wrote it. The check
+  narrows the window rather than closing it: completion and rollback in
+  different processes are not mutually excluded.
 - **Start guard.** A pending write that this process does not have open is
   rolled back (§3.4), unless its writer keeps a heartbeat and it is live; the
   write that found it then fails with `WriteConflict`. Reading the heartbeat
@@ -203,34 +205,47 @@ as in Java, and a write rolls back an instant another process has open. If that
 instant's commit is already past its completion check, it reports success, and
 the rollback deletes its data files.
 
-A write whose new instant time is that of an instant the handle has listed, of
-any action, fails with `WriteConflict` before it stores anything, as can happen
-after a clock is set back. Fencing files of different actions do not collide on
-a file name, so `start_commit` lists the timeline again beside its inflight
-file, once its requested file is stored, and fails with `WriteConflict`,
-removing both, when any other file has its instant time. Two cases stay open: a
-write verb does not see an instant of another action whose first file is stored
-after the listing at its start, and `start_commit` does not see a write verb's
-stored after its own. Both take two processes and the same millisecond. A
-staged commit is then refused, and so is the rollback of its instant: the
-markers, the metadata table files and the heartbeat are named by the instant
-time alone, so either would delete the other write's files. Both look for a
-second action in the timeline listing they already make. A commit lists the
-timeline once more before it deletes a marked file its statuses do not name, or
-metadata table files of its instant, so it also sees a write that stored its
-first file since. When neither listing shows the other write, both can succeed,
-and each keeps its files; on a table with a metadata table the second to store
-its metadata delta commit is refused instead. On a table without one, readers
-count the rows of a refused write's data files once the other write completes,
-since its instant time is then that of a completed commit. `recommit` of an
-instant that completed reads the commit file and fails with `WriteConflict`
-when it does not hold the caller's files. That is one request, or two when both
-writes completed, made only in this case: a commit, and a `recommit` of an
-instant that is still inflight, make none for it.
+Two processes can mint the same instant time, within one millisecond or after a
+clock is set back. The markers, the metadata table files and the heartbeat are
+named by the instant time alone, so two such writes would share them, and
+fencing files of different actions do not collide on a file name. At most one
+of the two commits:
+
+- A write whose new instant time is that of an instant the handle has listed, of
+  any action, fails with `WriteConflict` before it stores anything.
+- Every write lists the timeline again once its requested file is stored, beside
+  its other fencing files, and fails with `WriteConflict` when any other file has
+  its instant time or its own requested file is gone. Of two writes that store a
+  file and then list, one sees the other. Both may fail.
+- No data file, marker or metadata table data is stored before that listing ends,
+  so a refused write has only fencing files to delete. Those of the metadata
+  delta commit are the same for both writes: it deletes them when it knows that
+  it stored the requested one. When that put reported that the file exists, which
+  a retried request can after its answer was lost, it deletes them only once a
+  further listing shows no file at the instant time.
+- A fencing file whose put fails otherwise, or a listing that fails, deletes
+  nothing: the instant stays pending for the next write to roll back (§3.4).
+
+A writer that does not list after its requested file, such as a Java writer, a
+compaction or an older hudi-rs, is seen only if its first file is stored before
+the listing. After that the completion check finds it.
+
+A staged commit that finds a second action at its instant time is refused, and so
+is the rollback of its instant, since either would delete the other write's
+files. Both look for it in the timeline listing they already make. A commit lists
+the timeline once more before it deletes a marked file its statuses do not name,
+or metadata table files of its instant, so it also sees a write that stored its
+first file since. On a table without a metadata table, readers count the rows of
+a refused staged commit's data files once the other write completes, since its
+instant time is then that of a completed commit. `recommit` of an instant that
+completed reads the commit file and fails with `WriteConflict` when it does not
+hold the caller's files. That is one request, or two when both writes completed,
+made only in this case: a commit, and a `recommit` of an instant that is still
+inflight, make none for it.
 
 `hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
 writer in another process that keeps a heartbeat, and fail. It adds a
-heartbeat, and makes the post-fence check on every write. The older key,
+heartbeat, and applies the post-fence check to every writer. The older key,
 `hoodie.cleaner.policy.failed.writes`, is read when the current one is not set,
 as in Java. Opening a table fails when the caller passes the older key, the
 table stores the current one, which would win, and only one of the two is
@@ -261,19 +276,15 @@ write back, whose commit then fails.
   settings, as Java does, so every writer of a table must use the same
   interval and tolerable misses: a writer with a shorter expiry rolls back a
   write that is still running.
-- **Post-fence check.** Once its fencing files are stored, a write lists the
-  timeline again and fails with `WriteConflict` when it shows another pending
-  write, or a completed write the plan did not see (a compaction completing on
-  a merge-on-read table aside), removing its own fencing files. An instant of
-  another action at the write's own instant time is another write's. Of two
-  writes that overlap, at least one sees the other this way; both may fail.
-- **Same instant time.** Two processes can mint the same instant time, and
-  the heartbeat is named by the instant time alone. A write that loses a
-  fencing file to another write of the same instant time (the requested file
-  to one of its action, the metadata table's to one of another), or that the
-  post-fence check refuses for one, fails with `WriteConflict`, stops
-  refreshing the heartbeat without deleting it, and removes only the fencing
-  files it stored.
+- **Post-fence check.** The listing beside a write's fencing files, which every
+  write makes for its own instant time, also fails it with `WriteConflict` when
+  it shows another pending write, or a completed write the plan did not see (a
+  compaction completing on a merge-on-read table aside). The write deletes its
+  own fencing files. Of two writes that overlap, at least one sees the other this
+  way; both may fail.
+- **Same instant time.** The heartbeat is named by the instant time alone, so a
+  write refused for another one at its instant time stops refreshing the
+  heartbeat without deleting it.
 - **Own expiry.** A write whose own heartbeat has not been stored within the
   expiry fails before the complete section, since another writer may be
   rolling it back.

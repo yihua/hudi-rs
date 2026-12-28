@@ -1986,7 +1986,6 @@ async fn test_write_planned_before_another_of_this_process_completed_is_refused(
                 Vec::new(),
                 Vec::new(),
                 lock.lock().await.unwrap(),
-                async { Ok(()) },
             )
             .await
             .unwrap_err();
@@ -2023,7 +2022,6 @@ async fn test_write_planned_before_a_dropped_handle_started_an_instant_is_refuse
             Vec::new(),
             Vec::new(),
             lock.lock().await.unwrap(),
-            async { Ok(()) },
         )
         .await
         .unwrap_err();
@@ -2074,7 +2072,6 @@ async fn test_write_at_the_instant_time_of_a_listed_instant_is_refused() {
                 Vec::new(),
                 Vec::new(),
                 lock.lock().await.unwrap(),
-                async { Ok(()) },
             )
             .await
             .unwrap_err();

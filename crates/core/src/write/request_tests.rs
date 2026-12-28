@@ -380,7 +380,7 @@ async fn test_merge_on_read_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 2),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -397,10 +397,9 @@ async fn test_merge_on_read_upsert_requests() {
     assert_eq!(record_index_shard_round_trips(&requests), 2, "{report}");
 }
 
-/// Detecting other writers adds a heartbeat, stored and deleted, and a second
-/// timeline listing: to a write verb, and, with the listing before its
-/// heartbeat, to `start_commit`, which otherwise stores two files and lists the
-/// timeline beside the second.
+/// Detecting other writers adds a heartbeat, stored and deleted, to a write
+/// verb, and to `start_commit` also a timeline listing before it. Both list the
+/// timeline once their requested file is stored whether or not they detect.
 #[tokio::test]
 async fn test_requests_of_detecting_other_writers() {
     use crate::write::heartbeat::DETECT_WRITERS;
@@ -415,8 +414,8 @@ async fn test_requests_of_detecting_other_writers() {
         .map(|kind| counts.get(kind).copied().unwrap_or(0))
     };
     for (options, upsert_counts, upsert_trips, start_counts, start_trips) in [
-        (vec![], [3, 0, 0, 3], 10, [1, 0, 0, 2], 2),
-        (vec![DETECT_WRITERS], [4, 1, 1, 3], 12, [2, 1, 0, 2], 5),
+        (vec![], [4, 0, 0, 3], 10, [1, 0, 0, 2], 2),
+        (vec![DETECT_WRITERS], [4, 1, 1, 3], 11, [2, 1, 0, 2], 5),
     ] {
         let open = async |dir: &std::path::Path| {
             written_table_with(dir, TableTypeValue::MergeOnRead, &options).await
@@ -507,7 +506,7 @@ async fn test_merge_on_read_delete_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
             ("PUT markers", 2),
             ("PUT metadata files", 1),
@@ -538,7 +537,7 @@ async fn test_copy_on_write_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -570,7 +569,7 @@ async fn test_copy_on_write_delete_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -1192,7 +1191,7 @@ async fn test_partitioned_append_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -1258,7 +1257,7 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 4),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -1304,7 +1303,7 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 2),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -1759,5 +1758,80 @@ async fn test_pending_clustering_plan_requests() {
         let mut expected = without.1.clone();
         *expected.entry("GET timeline".to_string()).or_default() += 1;
         assert_eq!(with.1, expected, "mor={mor}\n{}\n{}", without.0, with.0);
+    }
+}
+
+/// The timeline listing after a write's requested file runs beside the rest of
+/// its fencing, with and without a metadata table: it starts once that file is
+/// stored, and no marker or data file is stored before it ends.
+#[tokio::test]
+async fn test_a_write_lists_the_timeline_beside_its_fencing_files() {
+    for (metadata, partitioned, verb, trips) in [
+        (true, false, "append", 12),
+        (true, false, "upsert", 13),
+        (true, false, "delete", 13),
+        (true, false, "overwrite", 16),
+        (false, false, "append", 8),
+        (false, false, "upsert", 13),
+        (false, false, "delete", 13),
+        (false, false, "overwrite", 9),
+        (false, true, "append", 9),
+    ] {
+        let rows = |range: std::ops::Range<usize>, ts| match partitioned {
+            true => two_city_batch(range, ts),
+            false => batch(&ids(range), ts),
+        };
+        let setup = async |dir: &std::path::Path| {
+            let table = Table::create(dir.to_str().unwrap())
+                .with_table_name("t")
+                .with_record_key_fields(["id"])
+                .with_ordering_fields(["ts"])
+                .with_metadata_table_enabled(metadata);
+            let table = match partitioned {
+                true => table.with_partition_fields(["city"]),
+                false => table,
+            };
+            let mut table = table.create().await.unwrap();
+            // See written_table.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            table.append([rows(0..100, 1)]).await.unwrap();
+            if !partitioned {
+                table.upsert([rows(90..110, 2)]).await.unwrap();
+            }
+            table
+        };
+        let ((), requests) = requests_on(setup, async |table| match verb {
+            "append" => drop(table.append([rows(200..210, 3)]).await.unwrap()),
+            "upsert" => drop(table.upsert([rows(100..115, 3)]).await.unwrap()),
+            "overwrite" => drop(table.overwrite([rows(100..115, 3)]).await.unwrap()),
+            _ => delete(table).await,
+        })
+        .await;
+        let report = report(&format!("{verb}, metadata table: {metadata}"), &requests);
+        assert_eq!(serial_round_trips(&requests), trips, "{report}");
+
+        let requested = requests
+            .iter()
+            .find(|r| target(&r.path) == "timeline" && r.path.ends_with(".requested"))
+            .unwrap();
+        let listing = requests
+            .iter()
+            .find(|r| {
+                r.kind == RequestKind::List
+                    && target(&r.path) == "timeline"
+                    && r.start >= requested.end
+            })
+            .unwrap();
+        let inflight = requests
+            .iter()
+            .find(|r| target(&r.path) == "timeline" && r.path.ends_with("inflight"))
+            .unwrap();
+        assert!(listing.start < inflight.end, "{report}");
+        let early = requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::Put && r.start < listing.end)
+            .filter(|r| !target(&r.path).ends_with("timeline"))
+            .count();
+        assert_eq!(early, 0, "{report}");
     }
 }

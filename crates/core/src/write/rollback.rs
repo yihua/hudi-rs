@@ -389,16 +389,22 @@ async fn failed_writes(
         return Ok(pending);
     }
     ensure_no_live_heartbeat(table, storage, &candidates).await?;
-    let still_pending: std::collections::HashSet<String> = list_timeline(storage, timeline_dir)
+    // The later listing's entry is kept: its writer may have stored another
+    // fencing file since.
+    let mut still_pending: HashMap<String, PendingInstant> = list_timeline(storage, timeline_dir)
         .await?
         .pending
         .into_iter()
-        .map(|instant| instant.timestamp)
+        .map(|instant| (instant.timestamp.clone(), instant))
         .collect();
     Ok(pending
         .into_iter()
-        .filter(|instant| {
-            resumable.contains_key(&instant.timestamp) || still_pending.contains(&instant.timestamp)
+        .filter_map(|instant| {
+            still_pending.remove(&instant.timestamp).or_else(|| {
+                resumable
+                    .contains_key(&instant.timestamp)
+                    .then_some(instant)
+            })
         })
         .collect())
 }

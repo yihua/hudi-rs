@@ -790,9 +790,9 @@ impl ObjectStore for BeforeRequestStore {
 
 /// Wraps the store of a writer that mints the same instant time as another
 /// writer, as two processes can within one millisecond. Once the writer stores
-/// its first heartbeat, the instant time in it names `target`'s instant in
-/// every path the writer requests, and `target`'s instant time names its own
-/// in what it lists.
+/// its first heartbeat or requested file, the instant time in it names
+/// `target`'s instant in every path the writer requests, and `target`'s
+/// instant time names its own in what it lists.
 pub(crate) struct SameInstantTimeStore {
     inner: Arc<dyn ObjectStore>,
     swap: InstantTimeSwap,
@@ -824,7 +824,7 @@ impl InstantTimeSwap {
 
 impl SameInstantTimeStore {
     /// `target` holds the other writer's instant time by the time this writer
-    /// stores its first heartbeat.
+    /// stores its first heartbeat or requested file.
     pub(crate) fn new(
         inner: Arc<dyn ObjectStore>,
         target: Arc<std::sync::Mutex<Option<String>>>,
@@ -860,7 +860,12 @@ impl ObjectStore for SameInstantTimeStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
-        if let Some((_, instant)) = location.as_ref().split_once("/.hoodie/.heartbeat/") {
+        let path = location.as_ref();
+        let instant = path
+            .split_once("/.hoodie/.heartbeat/")
+            .or_else(|| path.split_once("/.hoodie/timeline/"))
+            .and_then(|(_, name)| name.split('.').next());
+        if let Some(instant) = instant {
             self.swap
                 .own
                 .lock()
