@@ -473,8 +473,9 @@ single-writer model (#1294).
 While an instant is open, the Rust write verbs such as `append`, on any `Table`
 handle of the process including the one that started the instant, fail with
 `WriteConflict` rather than roll it back. A write verb in another process rolls
-it back and deletes its staged files, and its commit then fails, unless the
-instant keeps a heartbeat and it is live. So a caller that keeps instants open
+it back and deletes its staged files, unless the instant keeps a heartbeat and
+it is live. Its commit then fails, or reports success and loses its rows when its
+last check came before the rollback plan. So a caller that keeps instants open
 while another hudi-rs process may write to the table sets
 `hoodie.clean.failed.writes.policy=LAZY` in the options of its handles. A Java
 writer under that policy neither rolls the instant back nor fails when it starts

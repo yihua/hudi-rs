@@ -227,6 +227,7 @@ pub(crate) async fn heartbeat_age(storage: &Storage, instant: &str) -> Result<Op
 /// The heartbeats of the instants one table handle writes (Java
 /// `HoodieHeartbeatClient`), shared by its clones.
 ///
+/// It also knows the instants this handle has open, with or without a heartbeat.
 /// A heartbeat is started once its instant is minted, before the instant's
 /// requested file is stored, and is refreshed by a background task until it is
 /// stopped or the client is dropped. A write verb stops the heartbeats it

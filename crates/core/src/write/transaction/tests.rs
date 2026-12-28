@@ -9069,7 +9069,8 @@ fn first_list_after_requested(
 /// millisecond, at most one commits, by default as when they look for each
 /// other. A refused write leaves none of its files on either timeline and no
 /// data file, the committed one keeps every row, and later writes find both
-/// read paths right.
+/// read paths right. The rows are not read when the first write lost its
+/// requested file to the second.
 #[tokio::test]
 async fn test_of_two_writes_at_one_instant_time_at_most_one_commits() {
     use GoesOn::*;

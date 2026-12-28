@@ -286,9 +286,9 @@ async fn rollback_pending_instants(
 const OPEN_ON_THIS_HANDLE: &str = "is open on this table handle, started with start_commit; \
      commit or roll it back before another write";
 
-/// Fail with [`CoreError::WriteConflict`] when one of `candidates` has a
-/// live heartbeat: a write still running, in another handle or process, or an
-/// instant this handle keeps open.
+/// Fail with [`CoreError::WriteConflict`] when one of `candidates` is open in
+/// this process or has a live heartbeat: a write still running, in another
+/// handle or process, or an instant this handle keeps open.
 async fn ensure_no_live_heartbeat(
     table: &Table,
     storage: &Storage,

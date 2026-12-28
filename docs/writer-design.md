@@ -160,17 +160,10 @@ to find another. On table version 8 and later:
 - **Writes of one process.** A process knows the handles that have written a
   table, by its base path, and which instants each has open. A write verb that
   finds one of them pending fails with `CoreError::WriteConflict` instead of
-  rolling it back. A write that fenced its instant while the process had another
-  one open, or after another write completed or `start_commit` returned that its
-  plan did not see, makes the post-fence check below, and `start_commit` the
-  start guard too. A write alone in its process makes neither.
+  rolling it back. While the process has another instant open, `start_commit`
+  makes this start guard and the post-fence check below too.
   - Each write opens its instant before it reads the others, so two open writes
-    cannot both miss each other. A process counts the instants completed on a
-    table, before and after the commit file is stored, and those started with
-    `start_commit`, once their files are stored. A write reads the count before
-    it lists the timeline and again after it fenced its instant. It reads the
-    open instants first and the count second, since a write is counted before
-    it closes.
+    cannot both miss each other.
   - A write verb closes its instant when it ends or its future is dropped, so the
     next write rolls it back at once. Once it is completing, the completion task
     keeps the instant open until the task ends, or dies with its runtime.
@@ -285,7 +278,8 @@ other write's commit for the caller's and report success.
 
 `hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
 writer in another process that keeps a heartbeat, and fail. It adds a
-heartbeat, and applies the post-fence check to every writer. The older key,
+heartbeat, and `start_commit` then always makes the start guard and the
+post-fence check. The older key,
 `hoodie.cleaner.policy.failed.writes`, is read when the current one is not set,
 as in Java. Opening a table fails when the caller passes the older key, the
 table stores the current one, which would win, and only one of the two is
@@ -320,8 +314,13 @@ write back, whose commit then fails.
   write makes for its own instant time, also fails it with `WriteConflict` when
   it shows another pending write, or a completed write the plan did not see (a
   compaction completing on a merge-on-read table aside). The write deletes its
-  own fencing files. Of two writes that overlap, at least one sees the other this
-  way; both may fail.
+  own fencing files. Of two writes that both list the timeline before either
+  stores its requested file, at least one sees the other this way; both may fail,
+  also when they write different partitions. A write verb makes this check by
+  default too. It then does not cover a write that starts after another one
+  stored its requested file, which rolls that one back. A fencing file of a
+  cancelled write that lands late fails the next write as well, and the one after
+  it rolls that instant back.
 - **Same instant time.** The heartbeat is named by the instant time alone, so a
   write refused for another one at its instant time stops refreshing the
   heartbeat without deleting it.

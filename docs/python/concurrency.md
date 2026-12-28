@@ -23,15 +23,23 @@
 
 hudi-rs supports one writer per table at a time. Writers in separate processes or on separate
 machines, including Spark jobs writing the same table, are not coordinated, and running them at
-the same time is not supported. By default nothing detects it:
+the same time is not supported. **Two processes that write at the same time can both report success
+while one loses rows.** An overwrite can also lose the rows it replaced. Set `LAZY` in every hudi-rs
+process to have one of them refused instead, see [below](#detect-a-second-writer). By default:
 
-- Two processes that write at the same time can both report success while one loses rows. An
-  overwrite can also lose the rows it replaced. Set `LAZY` in every hudi-rs process to have one of
-  them refused instead, see [below](#detect-a-second-writer).
-- A write rolls back every pending write it finds from another process, also one still running
-  there. That write then raises `HudiWriteConflictError`, or reports success and loses its rows,
-  because the rollback deletes its files. A Spark or Flink writer that sees a running hudi-rs write
-  rolls it back too.
+- A write that starts while another process writes rolls that write back. The running write then
+  raises `HudiWriteConflictError`, or reports success and loses its rows, because the rollback
+  deletes its files. A Spark or Flink writer that sees a running hudi-rs write rolls it back too.
+- When two hudi-rs writes start together, so that neither sees the other in time to roll it back, at
+  least one of them raises `HudiWriteConflictError`. That is also so when they write different
+  partitions. It holds for `append`, `upsert`, `delete` and `overwrite`, not for `start_commit`.
+
+So after a `HudiWriteConflictError`, wait until the other write has finished before you write again.
+A retry while it still runs rolls it back.
+
+A single writer can get the error too: when a write was cancelled or its process was killed, a file of
+it can reach the storage late, while the next write runs. The error then names a write that no longer
+runs. Run the refused write again.
 
 Writes that overlap in one process are detected on a table of version 8 or later: through separate
 handles on the same path, at least one of them raises `HudiWriteConflictError`.
@@ -152,6 +160,23 @@ not deleted. This needs another write that took the same instant time, in the sa
 completed. It happens after a restart, or when the other write is a clustering. To check, open the
 table again and look up the instant in `get_history()`. If no entry with that `requested_time` has your
 operation as its `operation_type`, such as `DELETE_PARTITION`, run the write again under a new instant.
+
+### A pending rollback of a completed write
+
+A write can fail with `pending rollback <R> targets completed instant <T>`. This happens when one
+process rolled back a write of another process, and stopped after that write had completed. Until it
+is cleared, every hudi-rs write fails, also with `LAZY`. **Do not clear it with a Spark write:** Spark
+finishes the rollback and deletes the rows of `<T>`, although that write reported success.
+
+If you started the rollback of `<T>` yourself, in Spark, finish it there. Otherwise:
+
+1. Stop all writers.
+2. Read the whole table and look for the rows of `<T>`.
+3. Look in `.hoodie/timeline` for a completed file named `<T>_<completion time>.<action>`. If it is
+   there, delete `<R>.rollback.requested` and `<R>.rollback.inflight`. If it is not, keep them.
+4. If the read in step 2 returned the rows, you are done.
+5. If it failed with a missing file, or rows are missing, the rollback had already deleted files.
+   [Rebuild the metadata table](#rebuild-the-metadata-table), then write the rows of `<T>` again.
 
 ### Rebuild the metadata table
 

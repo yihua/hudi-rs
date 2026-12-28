@@ -488,7 +488,7 @@ pub(crate) async fn delete_fencing_files(
 /// the heartbeat it starts before them and the snapshot it checks the
 /// timeline against after them.
 ///
-/// Together these refuse a second writer without a cross-process lock; see
+/// Together these refuse a write whose plan did not see another one; see
 /// `docs/writer-design.md` §3.2.
 pub(crate) struct WriteFence {
     storage: std::sync::Arc<Storage>,
