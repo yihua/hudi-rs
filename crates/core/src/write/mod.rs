@@ -77,11 +77,13 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::str::FromStr;
 
+use futures::TryStreamExt;
+
 use crate::Result;
 use crate::error::CoreError;
 use crate::file_group::log_file::writer::LogFileWriter;
 use crate::file_group::log_file::{BlockMetadataKey, BlockType};
-use crate::metadata::LAKE_FORMAT_METADATA_DIRS;
+use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::records::MetadataPartitionType;
 use crate::schema::delete::delete_record_list_avro_schema_json;
@@ -127,26 +129,32 @@ async fn put_partition_metadata(
 pub(crate) async fn ensure_root_partition_metadata(
     table: &crate::table::Table,
     instant: &str,
-    writes_partitions: bool,
 ) -> Result<()> {
-    if writes_partitions || is_table_partitioned(&table.hudi_configs)? {
+    if is_table_partitioned(&table.hudi_configs)? {
         return Ok(());
     }
     let storage = table.file_system_view.storage.as_ref();
-    if !table.timeline.completed_commits.is_empty()
-        && (storage.exists(PARTITION_METAFIELD_PREFIX).await?
-            || has_partition_directory(storage).await?)
-    {
+    if storage.exists(PARTITION_METAFIELD_PREFIX).await? || has_partition_metadata(storage).await? {
         return Ok(());
     }
     put_partition_metadata(storage, PARTITION_METAFIELD_PREFIX, 0, instant).await
 }
 
-async fn has_partition_directory(storage: &Storage) -> Result<bool> {
-    let directories = storage.list_dirs(None).await?;
-    Ok(directories
-        .iter()
-        .any(|directory| !LAKE_FORMAT_METADATA_DIRS.contains(&directory.as_str())))
+async fn has_partition_metadata(storage: &Storage) -> Result<bool> {
+    let is_metadata = |name: &str| name.starts_with(PARTITION_METAFIELD_PREFIX);
+    let (directories, files) = storage.list_dir_and_file_names("").await?;
+    if files.iter().any(|file| is_metadata(file)) {
+        return Ok(true);
+    }
+    for directory in directories.iter().filter(|dir| *dir != HUDI_METADATA_DIR) {
+        let mut paths = storage.list_relative_paths_stream(Some(directory))?;
+        while let Some(path) = paths.try_next().await? {
+            if path.rsplit('/').next().is_some_and(is_metadata) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Ensure `.hoodie_partition_metadata` exists for each partition in
@@ -1371,11 +1379,16 @@ pub(crate) async fn update_metadata_table(
     let codec = metadata::metadata_hfile_codec_for(table)?;
     let mut mdt_stats = HashMap::new();
     let mut index_definitions = None;
-    let writes_partitions = updates
+    let writes_root = updates
         .files
         .iter()
-        .any(|(partition, ..)| !partition.is_empty());
-    let root_partition_metadata = ensure_root_partition_metadata(table, instant, writes_partitions);
+        .any(|(partition, ..)| partition.is_empty());
+    let root_partition_metadata = async {
+        if writes_root {
+            ensure_root_partition_metadata(table, instant).await?;
+        }
+        Ok::<_, CoreError>(())
+    };
     // A write that added files to the table has a files partition update, so
     // its metadata delta commit is fenced while the partitions are updated,
     // unless it was fenced with the data instant.
@@ -1991,6 +2004,45 @@ mod tests {
             assert!(body.contains("commitTime=20260101000000000"), "{partition}");
         }
         assert!(!dir.path().join(".hoodie_partition_metadata").exists());
+    }
+
+    #[tokio::test]
+    async fn test_has_partition_metadata() {
+        for (files, expected) in [
+            (vec![], false),
+            (vec!["a.parquet", ".hoodie/hoodie.properties"], false),
+            (
+                vec![".hoodie/metadata/files/.hoodie_partition_metadata"],
+                false,
+            ),
+            (
+                vec![
+                    "_temporary/0/a.parquet",
+                    "metadata/v1.json",
+                    "_delta_log/0.json",
+                ],
+                false,
+            ),
+            (vec![".hoodie_partition_metadata"], true),
+            (vec![".hoodie_partition_metadata.parquet"], true),
+            (vec!["sf/.hoodie_partition_metadata.orc"], true),
+            (vec!["metadata/.hoodie_partition_metadata"], true),
+            (vec!["a/0", "b c=1%2F2/01/.hoodie_partition_metadata"], true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            for file in &files {
+                let path = dir.path().join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "x").unwrap();
+            }
+            let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+            let storage = Storage::new_with_base_url(base_url).unwrap();
+            assert_eq!(
+                has_partition_metadata(&storage).await.unwrap(),
+                expected,
+                "{files:?}"
+            );
+        }
     }
 
     /// Inflight commit metadata bytes: Avro OCF for layout v2, JSON for v1.

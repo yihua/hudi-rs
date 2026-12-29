@@ -224,23 +224,28 @@ its MDT files while its data files are stored: no reader trusts the MDT files
 before the MDT deltacommit completes, nor the data files before the data
 commit, and the MDT deltacommit is completed only once both are stored.
 
-A commit of an unpartitioned table also stores `.hoodie_partition_metadata` at
-the table root if it is missing, before the commit completes, with
-`partitionDepth=0`. Java's write handles do the same
+A commit that writes a file at the root of an unpartitioned table also stores
+`.hoodie_partition_metadata` there if it is missing, before the commit
+completes, with `partitionDepth=0`. Java's write handles do the same
 (`HoodiePartitionMetadata#trySave`). Its metadata table bootstrap
 (`HoodieBackedTableMetadataWriter#listAllPartitionsFromFilesystem`) lists the
 data files of a directory only if it holds that file, so without it a Spark
 write that builds the metadata table leaves the earlier rows out of default
-reads. The first commit of a table stores the file without checking for it.
-Each later commit checks with one HEAD request, beside the MDT updates.
+reads.
 
 The same bootstrap does not look below a directory that holds the file, so a
-file at the root of a partitioned table would hide every partition. It is
-therefore not stored when the table has partition fields, when the commit
-writes into a partition, or when the root of a table with completed commits has
-a directory other than `.hoodie`, `metadata` and `_delta_log`: such a table may
-be a partitioned one whose properties lack the partition fields. A commit that
-fails can leave the file behind, which changes no reads.
+file at the root of a partitioned table would hide every partition, or make
+Spark's reads fail. The properties of a table can lack its partition fields,
+and an open handle can hold an old timeline, so storage decides: the file is
+not stored when any directory other than the root `.hoodie` holds partition
+metadata. Other directories, such as a checkpoint or `_temporary`, do not
+matter. A partition that another writer creates after this check is not seen.
+
+The check is one HEAD request while the file is there. When it is missing, a
+listing of the root, one of each directory in it, and the PUT follow. With the
+metadata table enabled they run beside the MDT updates. Without it, and in a
+table below version 8, the commit waits for them. A commit that fails can leave
+the file behind, which changes no reads.
 
 MDT reads are **fenced by the data timeline** through the reader's
 `Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`). The

@@ -624,7 +624,7 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
     )
     .await?;
     let file_size = encoded.bytes.len() as i64;
-    crate::write::ensure_root_partition_metadata(table, &instant, false).await?;
+    crate::write::ensure_root_partition_metadata(table, &instant).await?;
     storage.put_file(&base_file_path, encoded.bytes).await?;
 
     let write_stat = HoodieWriteStat {

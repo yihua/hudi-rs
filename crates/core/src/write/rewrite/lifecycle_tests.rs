@@ -598,9 +598,9 @@ async fn test_later_commit_stores_missing_root_partition_metadata() {
                 table.append([first]).await.unwrap();
                 table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
                 std::fs::remove_file(dir.path().join(".hoodie_partition_metadata")).unwrap();
-                for other_format in ["metadata", "_delta_log"] {
-                    std::fs::create_dir(dir.path().join(other_format)).unwrap();
-                    std::fs::write(dir.path().join(other_format).join("0.json"), "{}").unwrap();
+                for unrelated in ["metadata", "_delta_log", "_temporary", "checkpoint"] {
+                    std::fs::create_dir(dir.path().join(unrelated)).unwrap();
+                    std::fs::write(dir.path().join(unrelated).join("0.json"), "{}").unwrap();
                 }
 
                 let mut table = Table::new(uri).await.unwrap();
@@ -649,20 +649,94 @@ async fn test_partitioned_table_gets_no_root_partition_metadata() {
             assert_eq!(root_partition_metadata(dir.path()), None, "{ctx}");
             let partition = dir.path().join("city=sf/.hoodie_partition_metadata");
             assert!(partition.is_file(), "{ctx}");
-
-            let properties = dir.path().join(".hoodie/hoodie.properties");
-            let stripped: String = std::fs::read_to_string(&properties)
-                .unwrap()
-                .lines()
-                .filter(|line| !line.starts_with("hoodie.table.partition.fields="))
-                .map(|line| format!("{line}\n"))
-                .collect();
-            std::fs::write(&properties, stripped).unwrap();
-            let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-            assert!(!crate::table::partition::is_table_partitioned(&table.hudi_configs).unwrap());
-            table.append([batch(&[("b", "sf", 1, 20)])]).await.unwrap();
-            assert_eq!(root_partition_metadata(dir.path()), None, "{ctx}");
         }
+    }
+}
+
+/// A root file would hide every partition from Java's metadata table bootstrap.
+#[tokio::test]
+async fn test_table_without_its_partition_fields_gets_no_root_partition_metadata() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for metadata in [true, false] {
+            for (hive_style, city, partition) in
+                [(true, "sf", "city=sf"), (false, "metadata", "metadata")]
+            {
+                for verb in ["append", "upsert"] {
+                    let ctx = format!("{table_type:?} metadata: {metadata} {partition} {verb}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut table = Table::create(dir.path().to_str().unwrap())
+                        .with_table_name("t")
+                        .with_table_type(table_type.clone())
+                        .with_record_key_fields(["id"])
+                        .with_partition_fields(["city"])
+                        .with_ordering_fields(["ts"])
+                        .with_metadata_table_enabled(metadata)
+                        .with_hive_style_partitioning(hive_style)
+                        .create()
+                        .await
+                        .unwrap();
+                    table.append([batch(&[("a", city, 1, 10)])]).await.unwrap();
+                    let stored = dir
+                        .path()
+                        .join(partition)
+                        .join(".hoodie_partition_metadata");
+                    assert!(stored.is_file(), "{ctx}");
+
+                    let properties = dir.path().join(".hoodie/hoodie.properties");
+                    let stripped: String = std::fs::read_to_string(&properties)
+                        .unwrap()
+                        .lines()
+                        .filter(|line| !line.starts_with("hoodie.table.partition.fields="))
+                        .map(|line| format!("{line}\n"))
+                        .collect();
+                    std::fs::write(&properties, stripped).unwrap();
+                    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+                    assert!(
+                        !crate::table::partition::is_table_partitioned(&table.hudi_configs)
+                            .unwrap(),
+                        "{ctx}"
+                    );
+                    let next = batch(&[("b", city, 1, 20)]);
+                    match verb {
+                        "append" => table.append([next]).await,
+                        _ => table.upsert([next]).await,
+                    }
+                    .unwrap();
+                    let root_files = std::fs::read_dir(dir.path())
+                        .unwrap()
+                        .filter(|entry| entry.as_ref().unwrap().path().is_file())
+                        .count();
+                    assert!(root_files > 0, "{ctx}: the write must reach the root");
+                    assert_eq!(root_partition_metadata(dir.path()), None, "{ctx}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_writers_store_the_root_partition_metadata_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let table =
+        create_with_partition_fields(dir.path(), TableTypeValue::CopyOnWrite, &[], true).await;
+    let whole: Vec<String> = (0..16).map(|n| format!("2026010100000{n:04}")).collect();
+    for _ in 0..20 {
+        let writers = whole.iter().map(|instant| {
+            let (table, instant) = (table.clone(), instant.clone());
+            let (path, all) = (dir.path().to_path_buf(), whole.clone());
+            tokio::spawn(async move {
+                crate::write::ensure_root_partition_metadata(&table, &instant)
+                    .await
+                    .unwrap();
+                let read = root_partition_metadata(&path);
+                assert!(
+                    all.iter().any(|i| read == root_partition_metadata_of(i)),
+                    "{read:?}"
+                );
+            })
+        });
+        futures::future::try_join_all(writers).await.unwrap();
+        std::fs::remove_file(dir.path().join(".hoodie_partition_metadata")).unwrap();
     }
 }
 
@@ -679,17 +753,14 @@ async fn test_failed_first_commit_keeps_only_the_root_partition_metadata() {
         let first = batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)]);
         assert!(table.append([first]).await.is_err(), "{ctx}");
         assert!(!store.is_armed(), "{ctx}");
-        assert!(root_partition_metadata(dir.path()).is_some(), "{ctx}");
+        let stored = root_partition_metadata(dir.path());
+        assert!(stored.is_some(), "{ctx}");
         assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 0, "{ctx}");
 
         let mut retry = Table::new(uri).await.unwrap();
         let result = retry.append([batch(&[("c", "sf", 1, 30)])]).await.unwrap();
         let instant = result.requested_time.unwrap();
-        assert_eq!(
-            root_partition_metadata(dir.path()),
-            root_partition_metadata_of(&instant),
-            "{ctx}"
-        );
+        assert_eq!(root_partition_metadata(dir.path()), stored, "{ctx}");
         let data_files: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())

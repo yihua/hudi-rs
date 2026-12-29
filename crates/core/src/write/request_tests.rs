@@ -517,13 +517,17 @@ async fn test_later_commits_only_check_the_root_partition_metadata() {
         let so_far = || root_partition_metadata_requests(&recording.log.all_requests());
         assert!(so_far().is_empty(), "{ctx}: {:?}", so_far());
         table.append([batch(&ids(0..100), 1)]).await.unwrap();
-        assert_eq!(so_far(), ["PUT"], "{ctx}");
+        assert_eq!(so_far(), ["HEAD", "PUT"], "{ctx}");
         table.append([batch(&ids(100..110), 1)]).await.unwrap();
         table.upsert([batch(&ids(90..115), 2)]).await.unwrap();
         delete(&mut table).await;
         let mut reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         reopened.append([batch(&ids(200..210), 3)]).await.unwrap();
-        assert_eq!(so_far(), ["PUT", "HEAD", "HEAD", "HEAD", "HEAD"], "{ctx}");
+        assert_eq!(
+            so_far(),
+            ["HEAD", "PUT", "HEAD", "HEAD", "HEAD", "HEAD"],
+            "{ctx}"
+        );
     }
 }
 
