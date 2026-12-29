@@ -1,0 +1,25 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  alter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.10'}
+      - run: |
+          cd $RUNNER_TEMP; pip -q install pyspark==3.5.5 setuptools
+          curl -sfLo rel.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/1.2.1/hudi-spark3.5-bundle_2.12-1.2.1.jar
+          export JAVA_HOME=$JAVA_HOME_17_X64 PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $PWD/rel.jar pyspark-shell"
+          mkdir w tables; cd w; python $GITHUB_WORKSPACE/crates/core/tests/zz/alter.py $RUNNER_TEMP/tables 2>../e.txt | grep P22 || true; grep -c . ../e.txt; tail -5 ../e.txt | cut -c1-300; ls ../tables
+      - run: |
+          export TABLES=$RUNNER_TEMP/tables CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          for x in main:0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a pr:9079a5a733db69a4f3e22c863c7036d83e8aa0ad; do
+            B=${x%%:*}; W=$RUNNER_TEMP/$B; git worktree add -q --detach $W ${x##*:}; cp crates/core/tests/zz_probe.rs $W/crates/core/tests/; cd $W; cargo clean -q -p hudi-core 2>/dev/null || true
+            cargo test -p hudi-core --no-default-features --features arrow/chrono-tz --test zz_probe -- --nocapture > $RUNNER_TEMP/$B.txt 2>&1 || echo "$B run failed"
+            grep -E "P23|panicked|test result" $RUNNER_TEMP/$B.txt | cut -c1-900 | sed "s/^/[$B] /"; grep -A9 -E "^error" $RUNNER_TEMP/$B.txt | head -40; cd $GITHUB_WORKSPACE
+          done
