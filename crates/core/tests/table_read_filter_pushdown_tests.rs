@@ -22,10 +22,15 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::table::{ReadOptions, Table};
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tempfile::tempdir;
 
 fn batch(ids: &[&str], values: &[i64]) -> RecordBatch {
@@ -208,4 +213,115 @@ async fn test_a_losing_log_record_does_not_leak_through_a_pushed_filter() {
         rows(&table, &filters(&[("value", "=", "5")])).await,
         vec![("a1".to_string(), 5)]
     );
+}
+
+/// Rewrites the only data file under `dir` with its column `at` stored as `stored`.
+fn store_at_as(dir: &std::path::Path, stored: ArrayRef) {
+    let path = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "parquet"))
+        .unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mut batches = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+    let batch = batches.next().unwrap().unwrap();
+    let columns = batch
+        .schema()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, column)| {
+            let column = if field.name() == "at" {
+                &stored
+            } else {
+                column
+            };
+            (field.name().clone(), column.clone(), field.is_nullable())
+        })
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+/// A filter returns the rows whose timestamps match as the reader returns them, both for a
+/// file in another unit than the table's and for milliseconds an old writer labelled as
+/// microseconds.
+#[tokio::test]
+async fn test_timestamp_filters_match_the_values_the_reader_returns() {
+    // 2024-01-01T12:00:00Z and 2024-06-01T12:00:00Z
+    let millis = vec![1_704_110_400_000_i64, 1_717_243_200_000];
+    let in_millis: ArrayRef =
+        Arc::new(TimestampMillisecondArray::from(millis.clone()).with_timezone("UTC"));
+    let in_micros: ArrayRef = Arc::new(
+        TimestampMicrosecondArray::from_iter_values(millis.iter().map(|v| v * 1000))
+            .with_timezone("UTC"),
+    );
+    let mislabelled: ArrayRef =
+        Arc::new(TimestampMicrosecondArray::from(millis).with_timezone("UTC"));
+
+    for (written, stored) in [(in_micros, in_millis.clone()), (in_millis, mislabelled)] {
+        let label = format!("{} stored as {}", written.data_type(), stored.data_type());
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_metadata_table_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        let ids: ArrayRef = Arc::new(StringArray::from(vec!["jan", "jun"]));
+        let value: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        let batch =
+            RecordBatch::try_from_iter([("id", ids), ("value", value), ("at", written)]).unwrap();
+        table.append([batch]).await.unwrap();
+        store_at_as(dir.path(), stored);
+
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        for (operator, time, expected) in [
+            (">=", "2024-01-01T00:00:00Z", vec!["jan", "jun"]),
+            ("=", "2024-01-01T12:00:00Z", vec!["jan"]),
+            (">", "2024-03-01T00:00:00Z", vec!["jun"]),
+            ("<", "2024-01-01T00:00:00Z", vec![]),
+        ] {
+            let found = rows(&table, &filters(&[("at", operator, time)])).await;
+            let found: Vec<_> = found.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(found, expected, "{label}: at {operator} {time}");
+        }
+    }
+}
+
+/// File group reader version 1 filters on the file's own values, which can match where the
+/// table's coarser unit would round them away.
+#[tokio::test]
+async fn test_timestamp_filter_keeps_a_file_in_a_finer_unit() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    let id: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
+    let value: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+    let at: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![7]));
+    let batch = RecordBatch::try_from_iter([("id", id), ("value", value), ("at", at)]).unwrap();
+    table.append([batch]).await.unwrap();
+    store_at_as(
+        dir.path(),
+        Arc::new(TimestampMicrosecondArray::from(vec![7999])),
+    );
+
+    let version = [("hoodie.read.file.group.reader.version", "1")];
+    let table = Table::new_with_options(dir.path().to_str().unwrap(), version)
+        .await
+        .unwrap();
+    let later = filters(&[("at", ">", "1970-01-01T00:00:00.007500")]);
+    assert_eq!(rows(&table, &later).await, vec![("a".to_string(), 1)]);
 }

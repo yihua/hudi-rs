@@ -963,23 +963,24 @@ mod type_changed_columns {
     use hudi_core::expr::filter::Filter;
     use hudi_core::table::file_pruner::FilePruner;
     use parquet::basic::Type as PhysicalType;
-    use parquet::data_type::{ByteArray, ByteArrayType};
+    use parquet::data_type::{ByteArray, ByteArrayType, DataType as ParquetType, Int64Type};
     use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::parser::parse_message_type;
 
     /// Writes `values` as the only column, a BYTE_ARRAY, of `message_type`.
     fn write_byte_array_file(path: &std::path::Path, message_type: &str, values: &[&[u8]]) {
+        let values: Vec<ByteArray> = values.iter().map(|v| ByteArray::from(v.to_vec())).collect();
+        write_file::<ByteArrayType>(path, message_type, &values);
+    }
+
+    fn write_file<T: ParquetType>(path: &std::path::Path, message_type: &str, values: &[T::T]) {
         let schema = Arc::new(parse_message_type(message_type).unwrap());
         let mut writer =
             SerializedFileWriter::new(File::create(path).unwrap(), schema, Default::default())
                 .unwrap();
         let mut row_group = writer.next_row_group().unwrap();
         let mut column = row_group.next_column().unwrap().unwrap();
-        let values: Vec<ByteArray> = values.iter().map(|v| ByteArray::from(v.to_vec())).collect();
-        column
-            .typed::<ByteArrayType>()
-            .write_batch(&values, None, None)
-            .unwrap();
+        column.typed::<T>().write_batch(values, None, None).unwrap();
         column.close().unwrap();
         row_group.close().unwrap();
         writer.close().unwrap();
@@ -1040,5 +1041,95 @@ mod type_changed_columns {
         );
         assert!(keeps_file_for_text_filter(&plain, "b"));
         assert!(!keeps_file_for_text_filter(&plain, "c"));
+    }
+
+    type Bounds = (Option<i64>, Option<i64>);
+
+    /// Footer bounds of the one-column file holding `stored`, as a table column of
+    /// `table_type` reads them.
+    fn bounds_read_as(stored: ArrayRef, table_type: DataType) -> Bounds {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("timestamps.parquet");
+        let field = Field::new("at", stored.data_type().clone(), false);
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![stored]).unwrap();
+        write_parquet_file(&batch, &path);
+        footer_bounds(&path, table_type)
+    }
+
+    fn footer_bounds(path: &std::path::Path, table_type: DataType) -> Bounds {
+        let schema = Schema::new(vec![Field::new("at", table_type.clone(), true)]);
+        let stats =
+            StatisticsContainer::from_parquet_metadata(&read_parquet_metadata(path), &schema);
+        let value = |bound: &Option<ArrayRef>| {
+            bound.as_ref().map(|bound| {
+                assert_eq!(bound.data_type(), &table_type);
+                get_int64(&arrow_cast::cast(bound, &DataType::Int64).unwrap())
+            })
+        };
+        let at = &stats.columns["at"];
+        (value(&at.min_value), value(&at.max_value))
+    }
+
+    /// Bounds follow the value the reader returns: scaled to a finer unit, unknown in a
+    /// coarser one, and unchanged for milliseconds that an old writer labelled as microseconds.
+    #[test]
+    fn test_timestamp_footer_bounds_are_read_in_the_table_unit() {
+        use arrow_schema::TimeUnit::{Microsecond, Millisecond};
+        let utc = |unit| DataType::Timestamp(unit, Some("UTC".into()));
+        let local = |unit| DataType::Timestamp(unit, None);
+        let millis = |values: Vec<i64>| TimestampMillisecondArray::from(values);
+        let micros = |values: Vec<i64>| TimestampMicrosecondArray::from(values);
+
+        let cases: [(ArrayRef, DataType, Bounds); 5] = [
+            (
+                Arc::new(millis(vec![-2, 7]).with_timezone("UTC")),
+                utc(Microsecond),
+                (Some(-2000), Some(7000)),
+            ),
+            (
+                Arc::new(millis(vec![-2, 7])),
+                local(Microsecond),
+                (Some(-2000), Some(7000)),
+            ),
+            (
+                Arc::new(micros(vec![-1, 7999])),
+                local(Millisecond),
+                (None, None),
+            ),
+            (
+                Arc::new(micros(vec![-2, 7]).with_timezone("UTC")),
+                utc(Millisecond),
+                (Some(-2), Some(7)),
+            ),
+            (
+                Arc::new(millis(vec![1, i64::MAX]).with_timezone("UTC")),
+                utc(Microsecond),
+                (Some(1000), None),
+            ),
+        ];
+        for (stored, table_type, expected) in cases {
+            let label = format!("{} read as {table_type}", stored.data_type());
+            assert_eq!(bounds_read_as(stored, table_type), expected, "{label}");
+        }
+    }
+
+    /// Older writers set only the converted type, which carries no zone and means UTC.
+    #[test]
+    fn test_timestamp_footer_bounds_use_the_converted_type() {
+        use arrow_schema::TimeUnit::{Microsecond, Millisecond};
+        let temp_dir = tempdir().unwrap();
+        for (converted, table_unit, expected) in [
+            ("TIMESTAMP_MILLIS", Microsecond, (Some(-2000), Some(7000))),
+            ("TIMESTAMP_MICROS", Millisecond, (Some(-2), Some(7))),
+        ] {
+            let path = temp_dir.path().join(converted);
+            let message = format!("message schema {{ required int64 at ({converted}); }}");
+            write_file::<Int64Type>(&path, &message, &[-2, 7]);
+            let metadata = read_parquet_metadata(&path);
+            let column = metadata.row_group(0).column(0).column_descr();
+            assert!(column.logical_type_ref().is_none(), "{converted}");
+            let table_type = DataType::Timestamp(table_unit, Some("UTC".into()));
+            assert_eq!(footer_bounds(&path, table_type), expected, "{converted}");
+        }
     }
 }
