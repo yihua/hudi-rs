@@ -1,0 +1,20 @@
+name: Probe
+on: [push]
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: git fetch -q https://github.com/apache/hudi-rs.git main pull/1698/head
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: |
+          for v in old new; do
+            git worktree add -q --detach $RUNNER_TEMP/$v $([ $v = old ] && echo 6a0088f925c32e876b14502cc3b1ed2d43b513fa || echo 743a500e250d38d20e2cc4479fad7b108c0f3a46)
+            cp crates/core/tests/zz_probe.rs $RUNNER_TEMP/$v/crates/core/tests/zz_probe.rs
+            cp crates/core/tests/zz/zz_refusals.rs $RUNNER_TEMP/$v/crates/core/tests/zz_refusals.rs
+          done
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          for v in old new; do (cd $RUNNER_TEMP/$v && touch crates/core/src/lib.rs && WHO=$v cargo test -p hudi-core --no-default-features --test zz_probe --test zz_refusals -- --nocapture); done
+          cd $RUNNER_TEMP/new && cargo test -p hudi-core --no-default-features --lib write:: 2>&1 | tail -8 && cargo test -p hudi-core --no-default-features --test table_write_tests 2>&1 | tail -8 && cargo clippy -p hudi-core --no-default-features --tests -- -D warnings 2>&1 | tail -4 && echo CLIPPY-OK
