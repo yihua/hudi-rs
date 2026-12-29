@@ -1,0 +1,24 @@
+name: Probe
+on: [push]
+permissions: {contents: read, actions: read}
+jobs:
+  probe:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.10'}
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: '17'}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          cd $RUNNER_TEMP
+          for x in main:52450572431 pr:52495317726; do b=${x%%:*}; gh run download ${x#*:} -R apache/hudi-rs -n python-artifact-ubuntu-22.04-arm-3.10 -D w$b; python -m venv $b; $b/bin/pip -q install pyarrow $(find w$b -name "*.whl" | head -1); done
+          python -m venv new && new/bin/pip -q install pyspark==4.1.4
+          curl -sfLo hudi.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark4.1-bundle_2.13/1.2.1/hudi-spark4.1-bundle_2.13-1.2.1.jar
+      - run: |
+          set +e; cd $RUNNER_TEMP; $JAVA_HOME/bin/java -version; export PYSPARK_PYTHON=$RUNNER_TEMP/new/bin/python
+          PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $RUNNER_TEMP/hudi.jar pyspark-shell" $PYSPARK_PYTHON $GITHUB_WORKSPACE/spark_marker2.py $RUNNER_TEMP/out 2>$RUNNER_TEMP/err.txt; echo "exit $?"; tail -20 $RUNNER_TEMP/err.txt | cut -c1-300
+          echo "=== earlier grid with the PR wheel"; new/bin/pip -q install pyarrow $(find wpr -name "*.whl" | head -1)
+          PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $RUNNER_TEMP/hudi.jar pyspark-shell" $PYSPARK_PYTHON $GITHUB_WORKSPACE/spark_marker.py $RUNNER_TEMP/out1 2>$RUNNER_TEMP/err1.txt; echo "exit $?"; tail -5 $RUNNER_TEMP/err1.txt | cut -c1-300
