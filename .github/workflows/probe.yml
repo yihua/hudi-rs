@@ -1,0 +1,28 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+jobs:
+  java:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with: {repository: apache/hudi, ref: 53603bf2045804e6296431feb38c3d1e2400a516, path: hudi, fetch-depth: 1}
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: '11', cache: maven, cache-dependency-path: hudi/pom.xml}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.11'}
+      - run: |
+          cd $RUNNER_TEMP; python -m venv sp && sp/bin/pip -q install pyspark==3.5.5 setuptools
+          curl -sfLo rel.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/1.2.1/hudi-spark3.5-bundle_2.12-1.2.1.jar
+          export PYSPARK_PYTHON=$PWD/sp/bin/python PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $PWD/rel.jar pyspark-shell"
+          sp/bin/python $GITHUB_WORKSPACE/crates/core/tests/zz/java.py $PWD/o1 1.2.1 2>e1.txt || { echo "PJ 1.2.1 script failed"; tail -30 e1.txt | cut -c1-300; }
+      - run: |
+          cd hudi; (cd . && git log -1 --format='PJ master %h %s')
+          mvn -q -B -ntp package -T 2 -Dspark3.5 -Dscala-2.12 -DskipTests -Dcheckstyle.skip -Dscalastyle.skip -Drat.skip -Djacoco.skip -am -pl packaging/hudi-spark-bundle > $RUNNER_TEMP/mvn.txt 2>&1 || { echo "PJ master build failed"; grep -E "ERROR|BUILD" $RUNNER_TEMP/mvn.txt | head -40 | cut -c1-300; exit 1; }
+          ls -la packaging/hudi-spark-bundle/target/*.jar
+      - run: |
+          cd $RUNNER_TEMP; J=$(ls $GITHUB_WORKSPACE/hudi/packaging/hudi-spark-bundle/target/hudi-spark3.5-bundle_2.12-*.jar | grep -v "sources\|original\|tests" | head -1); echo "PJ master jar $(basename $J)"
+          export PYSPARK_PYTHON=$PWD/sp/bin/python PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $J pyspark-shell"
+          sp/bin/python $GITHUB_WORKSPACE/crates/core/tests/zz/java.py $PWD/o2 master 2>e2.txt || { echo "PJ master script failed"; tail -30 e2.txt | cut -c1-300; }
