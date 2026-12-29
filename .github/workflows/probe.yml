@@ -1,0 +1,63 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  tables:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.10'}
+      - run: |
+          cd $RUNNER_TEMP; pip -q install pyspark==3.5.5 setuptools
+          curl -sfLo rel.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/1.2.1/hudi-spark3.5-bundle_2.12-1.2.1.jar
+          export JAVA_HOME=$JAVA_HOME_17_X64 PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $PWD/rel.jar pyspark-shell"
+          Z=$GITHUB_WORKSPACE/crates/core/tests/zz
+          for z in UTC America/Los_Angeles; do mkdir -p w && (cd w && python $Z/write2.py $z $RUNNER_TEMP/tables/$(echo $z | tr / _) 2>../w.txt | grep CASE | sed "s|^|P6 written in $z |") || tail -20 w.txt; rm -rf w; done
+          for z in UTC America/Los_Angeles; do python $Z/read_spark.py $z $RUNNER_TEMP/tables 2>r.txt | grep SPARK | sed 's/^/P6 /' || tail -20 r.txt; done
+      - run: |
+          export TABLES=$RUNNER_TEMP/tables CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          for x in main:0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a with1680:5f2351eff31923a880db486fc093f73ad71ec3e9 with1680and1737:b811e55dd45b0379f7e2a0ba82cbeae8120bbed3; do
+            export BUILD=${x%%:*}; W=$RUNNER_TEMP/$BUILD; git worktree add -q --detach $W ${x##*:}
+            cp crates/core/tests/zz_probe.rs $W/crates/core/tests/; cd $W; touch crates/core/src/lib.rs
+            cargo clean -q -p hudi-core 2>/dev/null || true
+            cargo test -p hudi-core --no-default-features --test zz_probe -- --nocapture > $RUNNER_TEMP/$BUILD.txt 2>&1 || echo "P6 $BUILD run failed"
+            grep -E "^P6|^error|panicked|test result" $RUNNER_TEMP/$BUILD.txt | cut -c1-900; cd $GITHUB_WORKSPACE
+          done
+  merged:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y protobuf-compiler clang libclang-dev >/dev/null; sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target; run() { n=$1; shift; "$@" > $RUNNER_TEMP/o.txt 2>&1 && c=0 || c=$?; echo "P7 $n | exit $c | $(grep -E '^test result' $RUNNER_TEMP/o.txt | awk '{p+=$4;f+=$6;i+=$8} END{print p" passed "f" failed "i" ignored"}')"; [ $c = 0 ] || grep -E "^test .*FAILED|^error|Invalid timezone|panicked" $RUNNER_TEMP/o.txt | sort -u | head -12 | cut -c1-300 | sed 's/^/P7    /'; }
+          git checkout -q 0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a && touch crates/core/src/lib.rs
+          run "main: gold_parity_tests, no default features" cargo test -p hudi-core --no-default-features --no-fail-fast --test gold_parity_tests
+          run "main: gold_parity_tests, default features" cargo test -p hudi-core --no-fail-fast --test gold_parity_tests
+          git checkout -q 5f2351eff31923a880db486fc093f73ad71ec3e9 && touch crates/core/src/lib.rs
+          run "merged: gold_parity_tests, no default features" cargo test -p hudi-core --no-default-features --no-fail-fast --test gold_parity_tests
+          run "merged: gold_parity_tests, default features" cargo test -p hudi-core --no-fail-fast --test gold_parity_tests
+          run "merged: fmt" cargo fmt --all -- --check
+          run "merged: clippy hudi-core no default features" cargo clippy -p hudi-core --all-targets --no-default-features -- -D warnings
+          run "merged: hudi-core lib no default features" cargo test -p hudi-core --lib --no-default-features --no-fail-fast
+          run "merged: hudi-core all targets default features" cargo test -p hudi-core --no-fail-fast
+          run "merged: clippy workspace all features" cargo clippy --workspace --all-targets --all-features -- -D warnings
+          df -h $RUNNER_TEMP | tail -1
+          run "merged: workspace tests all features" cargo test --workspace --all-features --no-fail-fast
+  size:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y protobuf-compiler >/dev/null
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          for x in main:0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a with1680:5f2351eff31923a880db486fc093f73ad71ec3e9; do git checkout -q ${x##*:}; touch crates/core/src/lib.rs
+            cargo build -q --release -p hudi-core --no-default-features --example table_writes; f=$CARGO_TARGET_DIR/release/examples/table_writes; cp $f s; strip s
+            echo "P8 ${x%%:*} table_writes release: $(stat -c %s $f) bytes, stripped $(stat -c %s s) bytes, crates $(cargo tree -p hudi-core --no-default-features -e normal --prefix none | awk '{print $1,$2}' | sort -u | wc -l)"; rm s; done
