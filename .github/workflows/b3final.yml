@@ -1,0 +1,65 @@
+name: Two fixes
+'on':
+- push
+permissions:
+  contents: read
+  actions: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+jobs:
+  full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        ref:
+        - a37b2846232a148b3e8d4db80da22ad951b00b05
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ matrix.ref }}
+        persist-credentials: false
+    - run: 'sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+
+        sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler libclang-dev
+
+        '
+    - run: cargo fmt --all -- --check
+    - if: always()
+      run: cargo clippy -p hudi-core --all-targets --all-features -- -D warnings
+    - if: always()
+      run: cargo test --no-fail-fast --all-targets --all-features --workspace
+  red:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - ref: a37b2846232a148b3e8d4db80da22ad951b00b05
+          file: crates/core/src/file_group/log_file/avro.rs
+          target: log_block_compat_tests
+          name: nested_utc
+          expect: cannot be re-tagged
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ matrix.ref }}
+        persist-credentials: false
+    - run: sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler
+    - name: Without the fix the new test must fail with the bug's error
+      run: 'T="cargo test -p hudi-core --no-default-features --test ${{ matrix.target }}"; F=${{ matrix.file }}; W="${{ matrix.name }} naive=${{ matrix.naive }}"
+
+        if [ -n "${{ matrix.naive }}" ]; then sed -i ''s/evolve_array(&bound, &field).ok()/arrow_cast::cast(\&bound, field.data_type()).ok()/'' $F; git diff --stat | cat; [ -n "$(git diff --name-only)" ] || exit 1
+
+        else git fetch -q --depth 1 https://github.com/apache/hudi-rs 0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a; git checkout -q FETCH_HEAD -- $F; fi
+
+        if $T > red.txt 2>&1; then echo "PROOF $W red: passed without the fix"; exit 1; fi
+
+        grep -E "^test .*FAILED|test result|^error" -A3 red.txt | sed "s/^/PROOF $W red: /"; grep -E "${{ matrix.expect }}" red.txt | cut -c1-400 | sed "s/^/PROOF $W red: /" | grep .
+
+        git checkout -q ${{ matrix.ref }} -- $F; $T > green.txt 2>&1 || { tail -40 green.txt; exit 1; }; grep -E "${{ matrix.name }}|test result" green.txt | sed "s/^/PROOF $W green: /"
+
+        '
