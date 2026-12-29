@@ -1,0 +1,12 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+jobs:
+  variant:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: |
+          for b in main:0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a pr:HEAD; do git worktree add -q --detach $RUNNER_TEMP/${b%%:*} ${b#*:}; cp crates/core/tests/zz_probe.rs $RUNNER_TEMP/${b%%:*}/crates/core/tests/; (cd $RUNNER_TEMP/${b%%:*}; cargo test -p hudi-core --no-default-features --test zz_probe -- --nocapture > $RUNNER_TEMP/r.txt 2>&1; grep -E -A2 "P2 |^error|panicked|^  *-->|test result" $RUNNER_TEMP/r.txt | cut -c1-600 | sed "s/^/[${b%%:*}] /"); done
