@@ -888,7 +888,7 @@ impl Table {
         let storage = &self.file_system_view.storage;
         let file = ".hoodie/hoodie.properties";
         let backup = ".hoodie/hoodie.properties.backup";
-        for path in [file, backup, file] {
+        for (read, path) in [file, backup, file].into_iter().enumerate() {
             let bytes = match storage.get_file_data(path).await {
                 Ok(bytes) => bytes,
                 Err(StorageError::ObjectStoreError(object_store::Error::NotFound { .. })) => {
@@ -899,6 +899,9 @@ impl Table {
             if let Ok(properties) = parse_properties(&bytes)
                 && properties.contains_key(HudiTableConfig::TableName.as_ref())
             {
+                if read == 2 {
+                    return Ok(self.hudi_configs.as_options());
+                }
                 return Ok(properties);
             }
         }
