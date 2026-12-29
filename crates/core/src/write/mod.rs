@@ -130,7 +130,7 @@ pub(crate) async fn ensure_root_partition_metadata(
     table: &crate::table::Table,
     instant: &str,
 ) -> Result<()> {
-    if !table.timeline.completed_commits.is_empty() || is_table_partitioned(&table.hudi_configs)? {
+    if is_table_partitioned(&table.hudi_configs)? {
         return Ok(());
     }
     let storage = table.file_system_view.storage.as_ref();
