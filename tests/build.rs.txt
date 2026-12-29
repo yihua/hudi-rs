@@ -1,0 +1,8 @@
+let build = crate::write::append::generate_instant_time("local").await;
+std::fs::write(
+    dir.path().join(format!(
+        ".hoodie/metadata/.hoodie/timeline/00000000000000005_{build}.deltacommit"
+    )),
+    "{}",
+)
+.unwrap();
