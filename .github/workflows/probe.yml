@@ -1,0 +1,16 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  fix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          python3 fix1741.py
+          cargo test -p hudi-core --no-default-features --features arrow/chrono-tz --test zz_probe -- --nocapture > r.txt 2>&1 || echo "probe failed"
+          grep -E -A6 "P7 |^error|panicked|^test result" r.txt | grep -v "^--" | sed "s/^.*P7 /P7 /; s/^/[fix] /" | cut -c1-420
+          cargo test -p hudi-core --no-default-features --features arrow/chrono-tz --lib > l.txt 2>&1 || echo "lib failed"
+          grep -E "^test result|FAILED|^error" l.txt
