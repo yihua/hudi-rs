@@ -1,0 +1,13 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  t:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          set +e
+          cargo test -p hudi-core --no-default-features --lib -- fourteen_digit instant_time_minus_one previous_instant 2>&1 | grep -E "^test |^error|panicked|assert|left|right|^  *-->" | head -40
