@@ -1,0 +1,22 @@
+name: Late row steps
+on: [push]
+permissions: {contents: read, actions: read}
+jobs:
+  steps:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.12'}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          cd $RUNNER_TEMP; mkdir w; gh run download 52450572431 -R apache/hudi-rs -n python-artifact-ubuntu-22.04-arm-3.10 -D w; ls -R w
+          python -m venv main && main/bin/pip -q install pyspark==3.5.5 setuptools pyarrow $(find w -name "*.whl" | head -1)
+          python -m venv old && old/bin/pip -q install hudi==0.7.0 pyarrow
+          curl -sfLo hudi.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/1.2.1/hudi-spark3.5-bundle_2.12-1.2.1.jar
+          JAVA=$(env | grep -E '^JAVA_HOME_17' | head -1 | cut -d= -f2); echo "JAVA_HOME=$JAVA" >> $GITHUB_ENV; echo "PYSPARK_PYTHON=$RUNNER_TEMP/main/bin/python" >> $GITHUB_ENV
+      - run: |
+          cd $RUNNER_TEMP
+          export PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $RUNNER_TEMP/hudi.jar pyspark-shell"
+          $PYSPARK_PYTHON $GITHUB_WORKSPACE/late2/steps.py 2>err.txt; tail -8 err.txt | cut -c1-300
