@@ -1,0 +1,41 @@
+name: Nested timestamps
+on: [push]
+permissions: {contents: read, actions: read}
+env: {CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_TEST_DEBUG: '0'}
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: 'f6a57514f707c00f86cc93ded88461dd9bc7547a', persist-credentials: false}
+      - run: sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler
+      - run: cargo fmt --all -- --check
+      - if: always()
+        run: cargo clippy -p hudi-core --all-targets --no-default-features -- -D warnings
+      - if: always()
+        run: cargo test -p hudi-core --no-default-features --lib --tests --no-fail-fast
+      - name: The end-to-end test without the fix must fail
+        if: always()
+        run: |
+          git fetch -q --depth 1 https://github.com/apache/hudi-rs 0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a && git checkout -q FETCH_HEAD -- crates/core/src/file_group/log_file/avro.rs
+          cargo test -p hudi-core --no-default-features --test table_write_list_columns_tests nested_utc > red.txt 2>&1 && { echo "RED passed without the fix"; exit 1; }; grep -E "test result|panicked|re-tagged" -A2 red.txt | cut -c1-400
+  spark:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with: {ref: 'f6a57514f707c00f86cc93ded88461dd9bc7547a', path: code, persist-credentials: false}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.12'}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler libclang-dev
+          cd $RUNNER_TEMP; mkdir w-main w-fix; gh run download 52450572431 -R apache/hudi-rs -n python-artifact-ubuntu-22.04-arm-3.10 -D w-main
+          pip -q install maturin && (cd $GITHUB_WORKSPACE/code/python && maturin build -q -o $RUNNER_TEMP/w-fix)
+          python -m venv main && main/bin/pip -q install pyspark==4.1.4 pyarrow $(find w-main -name "*.whl" | head -1)
+          python -m venv other && other/bin/pip -q install pyarrow $(find w-fix -name "*.whl" | head -1)
+          curl -sfLo hudi.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark4.1-bundle_2.13/1.2.1/hudi-spark4.1-bundle_2.13-1.2.1.jar
+          export JAVA_HOME=$(env | grep -E '^JAVA_HOME_17' | head -1 | cut -d= -f2) PYSPARK_PYTHON=$PWD/main/bin/python PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $PWD/hudi.jar pyspark-shell"
+          main/bin/python $GITHUB_WORKSPACE/b3/more.py $RUNNER_TEMP/out $PWD/other/bin/python 2>err1.txt; tail -8 err1.txt | cut -c1-300
