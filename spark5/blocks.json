@@ -1,0 +1,26 @@
+{
+ "struct-field-added": [
+  [
+   "sql",
+   "create table struct_field (id string, ts bigint, address struct<city: string>) using hudi tblproperties (type = 'mor', primaryKey = 'id', preCombineField = 'ts') location '/tmp/struct_field';\ninsert into struct_field select 'a', 1, named_struct('city', 'Oslo') union all select 'b', 1, named_struct('city', 'Rome');\nupdate struct_field set ts = 2 where id = 'a';\n"
+  ],
+  [
+   "python",
+   "row = spark.sql(\"select 'b' as id, 2L as ts, named_struct('city', 'Rome', 'zip', '00100') as address\")\noptions = {\"hoodie.table.name\": \"struct_field\", \"hoodie.datasource.write.operation\": \"upsert\"}\nrow.write.format(\"hudi\").options(**options).mode(\"append\").save(\"/tmp/struct_field\")\n"
+  ],
+  [
+   "python",
+   "from hudi import HudiTable\n\npath = \"/tmp/struct_field\"\nprint(sorted((row[\"id\"], row[\"ts\"]) for batch in HudiTable(path).read() for row in batch.to_pylist()))\n"
+  ]
+ ],
+ "nested-timestamp": [
+  [
+   "sql",
+   "create table nested_time (id string, ts bigint, event struct<at: timestamp>) using hudi tblproperties (type = 'mor', primaryKey = 'id', preCombineField = 'ts') location '/tmp/nested_time';\ninsert into nested_time select 'a', 1, named_struct('at', timestamp'2026-01-01 00:00:00');\nupdate nested_time set ts = 2 where id = 'a';\n"
+  ],
+  [
+   "python",
+   "from hudi import HudiTable\n\npath = \"/tmp/nested_time\"\nprint(sorted((row[\"id\"], row[\"ts\"]) for batch in HudiTable(path).read() for row in batch.to_pylist()))\n"
+  ]
+ ]
+}
