@@ -384,10 +384,10 @@ async fn completion_holding(
             return Ok(completed.completion_time);
         }
     }
-    table.heartbeats.stop(instant).await;
     Err(CoreError::instant_lost(format!(
         "cannot commit {instant}: it is completed by a commit without these files; another write \
-         completed at its instant time, or it was committed with other statuses"
+         completed at its instant time, or it was committed with other statuses. Read the table \
+         before writing these rows again: reads may already return them"
     )))
 }
 
@@ -766,11 +766,11 @@ pub(crate) async fn commit(
         let state = commit_state(table, &files, instant);
         if matches!(state, CommitState::Completed) && recommit {
             drop(locked);
-            let completion = completion_holding(table, &files, instant, &paths).await?;
-            futures::join!(
-                markers::delete_marker_dir(storage.as_ref(), instant),
-                table.heartbeats.stop(instant)
-            );
+            let completion = completion_holding(table, &files, instant, &paths).await;
+            // The instant has completed, so its heartbeat guards nothing.
+            table.heartbeats.stop(instant).await;
+            let completion = completion?;
+            markers::delete_marker_dir(storage.as_ref(), instant).await;
             return Ok(write_result(instant, completion, &stats));
         }
         let (started_action, inflight) = ensure_open(table, &state, instant).await?;

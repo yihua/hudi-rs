@@ -1806,7 +1806,7 @@ async fn test_recommit_refuses_another_writes_completed_instant() {
                 is_conflict(
                     &error,
                     WriteConflictReason::InstantLost,
-                    &[&instant, "another write completed"]
+                    &[&instant, "another write completed", "Read the table"]
                 ),
                 "{ctx}: {error}"
             );
@@ -1861,7 +1861,7 @@ async fn test_recommit_of_a_completed_instant_compares_every_file() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("get failed"), "{error}");
-    drop(unreadable);
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
 
     let mut table = Table::new(uri).await.unwrap();
     let again = table

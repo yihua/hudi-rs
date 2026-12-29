@@ -109,7 +109,8 @@ create_exception!(
     HudiWriteConflictError,
     HudiCoreError,
     "Another writer's action conflicts with this write, so it stopped before committing.\n\
-     It changed no rows; a pending instant may remain for rollback.\n\
+     It changed no rows; a pending instant may remain for rollback. After a refused\n\
+     ``recommit``, though, reads may already return its rows: see there.\n\
      \n\
      Another writer may have started the same instant, or a failed write left an instant\n\
      file behind; or another writer completed, rolled back or changed what this write\n\

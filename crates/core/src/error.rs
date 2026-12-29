@@ -166,9 +166,11 @@ pub enum WriteConflictReason {
     /// instant that is not inflight, as one never started or already
     /// committed, has this reason too. The caller does not recommit the
     /// instant: it finishes a pending rollback with `rollback`, and writes
-    /// again under a new instant. An instant the caller completed itself,
-    /// whose completion request landed but reported a failure, is done, and
-    /// `recommit` returns it.
+    /// again under a new instant. After a `recommit` that failed because the
+    /// instant completed without the caller's files, readers may already return
+    /// the rows of those files: it reads the table before it writes them again.
+    /// An instant the caller completed itself, whose completion request landed
+    /// but reported a failure, is done, and `recommit` returns it.
     InstantLost,
     /// The instant is still the caller's and inflight, but another writer's
     /// completed commit conflicts with it: a file group it merges into has a
