@@ -1674,3 +1674,228 @@ async fn test_pending_clustering_plan_requests() {
         assert_eq!(with.1, expected, "mor={mor}\n{}\n{}", without.0, with.0);
     }
 }
+
+async fn probe_staged(
+    rli: bool,
+    again: bool,
+    metadata: bool,
+    files: usize,
+    partitions: usize,
+    merge: bool,
+) -> Vec<Request> {
+    use crate::write::{CommitOptions, CreateHandle, MergeHandle, WriteOperationType};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let city = |n: usize| format!("c{}", n % partitions);
+    let rows = |key: String, city: String| {
+        let key = Arc::new(StringArray::from(vec![key])) as ArrayRef;
+        RecordBatch::try_from_iter([
+            ("_hoodie_record_key", key.clone()),
+            ("id", key),
+            ("city", Arc::new(StringArray::from(vec![city])) as _),
+            ("value", Arc::new(Int64Array::from(vec![0])) as _),
+        ])
+        .unwrap()
+    };
+    // New file group `group`, keyed by its name, in the partition of `n`.
+    let stage = async |table: &Table, instant: &str, n: usize, group: &str| {
+        let mut handle = CreateHandle::builder(table.base_url().as_str())
+            .with_resolved_options(table.hudi_options())
+            .with_data_schema(schema.clone())
+            .with_instant_time(instant)
+            .with_partition_path(format!("city={}", city(n)))
+            .with_file_id(group)
+            .with_write_token("0-1-0")
+            .with_task_partition_id(0)
+            .build()
+            .unwrap();
+        handle.create_marker().await.unwrap();
+        handle
+            .write(&rows(group.to_string(), city(n)))
+            .await
+            .unwrap();
+        handle.close().await.unwrap()
+    };
+    let rewrite = async |table: &Table, instant: &str, n: usize, base: &str| {
+        let mut handle = MergeHandle::builder(table.base_url().as_str())
+            .with_resolved_options(table.hudi_options())
+            .with_data_schema(schema.clone())
+            .with_instant_time(instant)
+            .with_partition_path(format!("city={}", city(n)))
+            .with_file_id(format!("group-{n}"))
+            .with_write_token("0-1-0")
+            .with_task_partition_id(0)
+            .with_file_slice(Some(base), &[])
+            .build()
+            .unwrap();
+        handle.create_marker().await.unwrap();
+        handle
+            .write(&rows(format!("group-{n}"), city(n)))
+            .await
+            .unwrap();
+        handle.close().await.unwrap().unwrap()
+    };
+    let recording = record_all_storage_requests(DELAY);
+    let _cores = fix_available_cores(16);
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_metadata_table_enabled(metadata)
+        .with_record_index_enabled(rli)
+        .with_column_stats_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    // See written_table.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut bases = Vec::new();
+    for setup in 0..2 {
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let mut statuses = Vec::new();
+        if setup == 0 && merge {
+            for n in 0..files {
+                statuses.push(stage(&table, &instant, n, &format!("group-{n}")).await);
+            }
+            bases = statuses
+                .iter()
+                .map(|status| status.stat().path.clone().unwrap())
+                .collect();
+        } else {
+            statuses.push(stage(&table, &instant, 0, &format!("setup-{setup}")).await);
+        }
+        table
+            .commit(&instant, statuses, &schema, &CommitOptions::default())
+            .await
+            .unwrap();
+    }
+    let operation = if merge {
+        WriteOperationType::Upsert
+    } else {
+        WriteOperationType::Insert
+    };
+    let instant = table.start_commit(operation).await.unwrap();
+    let mut statuses = Vec::new();
+    for n in 0..files {
+        statuses.push(match bases.get(n) {
+            Some(base) => rewrite(&table, &instant, n, base).await,
+            None => stage(&table, &instant, n, &format!("group-{n}")).await,
+        });
+    }
+    // See requests_on.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now().into_std();
+    if again {
+        table
+            .recommit(&instant, statuses, &schema, &CommitOptions::default())
+            .await
+            .unwrap();
+    } else {
+        table
+            .commit(&instant, statuses, &schema, &CommitOptions::default())
+            .await
+            .unwrap();
+    }
+    tokio::time::resume();
+    // The heartbeat refresher is a task of its own that the commit never
+    // awaits, and the paused clock fires it whenever the runtime waits on a
+    // blocking file operation, so its PUTs would land on the commit's chain.
+    recording
+        .log
+        .all_requests()
+        .into_iter()
+        .filter(|request| request.start >= start)
+        .filter(|request| {
+            !(request.kind == RequestKind::Put && target(&request.path) == "heartbeat")
+        })
+        .collect()
+}
+
+fn probe_line(call: &str, shape: &str, requests: &[Request]) {
+    let gets = requests
+        .iter()
+        .filter(|r| r.kind == RequestKind::Get)
+        .count();
+    println!(
+        "PROBE {call} | {shape} | trips {} | gets {gets} | requests {}",
+        serial_round_trips(requests),
+        requests.len()
+    );
+}
+
+#[tokio::test]
+async fn probe_round_trips() {
+    use crate::write::WriteOperationType;
+    for (shape, metadata, rli) in [
+        ("record index", true, true),
+        ("metadata only", true, false),
+        ("no metadata", false, false),
+    ] {
+        let build = async |dir: &std::path::Path, table_type: TableTypeValue| {
+            let mut table = Table::create(dir.to_str().unwrap())
+                .with_table_name("t")
+                .with_table_type(table_type)
+                .with_record_key_fields(["id"])
+                .with_ordering_fields(["ts"])
+                .with_metadata_table_enabled(metadata)
+                .with_record_index_enabled(rli)
+                .create()
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            table.append([batch(&ids(0..100), 1)]).await.unwrap();
+            table.upsert([batch(&ids(90..110), 2)]).await.unwrap();
+            table
+        };
+        let setup = async |dir: &std::path::Path| build(dir, TableTypeValue::MergeOnRead).await;
+        let cow = async |dir: &std::path::Path| build(dir, TableTypeValue::CopyOnWrite).await;
+        let (_, r) = requests_on(setup, async |t| {
+            t.append([batch(&ids(200..210), 3)]).await.unwrap()
+        })
+        .await;
+        probe_line("append", shape, &r);
+        let (_, r) = requests_on(setup, async |t| {
+            t.upsert([batch(&ids(100..115), 3)]).await.unwrap()
+        })
+        .await;
+        probe_line("upsert", shape, &r);
+        let (_, r) = requests_on(setup, async |t| delete(t).await).await;
+        probe_line("delete", shape, &r);
+        let (_, r) = requests_on(cow, async |t| {
+            t.start_commit(WriteOperationType::Upsert).await.unwrap()
+        })
+        .await;
+        probe_line("start_commit", shape, &r);
+        let (_, r) = requests_on(setup, async |t| t.compact().await.unwrap()).await;
+        probe_line("compact", shape, &r);
+        let instant = std::cell::RefCell::new(String::new());
+        let (_, r) = requests_on(
+            async |dir| {
+                let mut table = cow(dir).await;
+                *instant.borrow_mut() = table
+                    .start_commit(WriteOperationType::Upsert)
+                    .await
+                    .unwrap();
+                table
+            },
+            async |t| {
+                let i = instant.borrow().clone();
+                assert!(t.rollback(&i).await.unwrap());
+            },
+        )
+        .await;
+        probe_line("rollback", shape, &r);
+        for (name, again) in [("commit", false), ("recommit", true)] {
+            let r = probe_staged(rli, again, metadata, 10, 2, false).await;
+            probe_line(name, shape, &r);
+        }
+    }
+}
