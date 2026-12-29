@@ -38,13 +38,13 @@ jobs:
           cd "$CRATE-0.8.0-rc.1"
           rustc "+$TC" --version; nproc; free -m
           cargo "+$TC" fetch
-          cat > /tmp/build.sh <<'SH'
+          cat > /tmp/build.sh <<SH
           grep '^0::' /proc/self/cgroup | cut -d: -f3 > /tmp/cg
-          export DOCS_RS=1
+          export DOCS_RS=1 HOME=$HOME PATH=$PATH CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
           exec cargo "+$TC" doc --lib --no-deps --no-default-features --features "$FEATURES" --target x86_64-unknown-linux-gnu -j 12
           SH
           sudo systemd-run --scope -q -p MemoryMax="$MAX" -p MemorySwapMax=0 \
-            sudo -u "$USER" -E env "PATH=$PATH" bash /tmp/build.sh > /tmp/build.log 2>&1 &
+            sudo -u "$USER" bash /tmp/build.sh > /tmp/build.log 2>&1 &
           pid=$!; peak=0; big=0
           while kill -0 $pid 2>/dev/null; do
             cg=/sys/fs/cgroup$(cat /tmp/cg 2>/dev/null)
@@ -55,4 +55,4 @@ jobs:
           wait $pid && r=ok || r=FAILED
           tail -5 /tmp/build.log
           echo "RESULT $CRATE $TC features=[$FEATURES] max=$MAX: $r, peak anon $peak MiB, largest process then: $at"
-          [ "$peak" -gt 0 ]
+          [ "$peak" -gt 1000 ]
