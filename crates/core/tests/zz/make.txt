@@ -1,0 +1,19 @@
+use arrow_array::{ArrayRef, Float64Array, Int32Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use hudi_core::config::table::TableTypeValue;
+use hudi_core::table::Table;
+use std::sync::Arc;
+#[tokio::test]
+async fn zz_make() {
+    let base = std::env::var("MADE").unwrap();
+    for (n, tt) in [("cow", TableTypeValue::CopyOnWrite), ("mor", TableTypeValue::MergeOnRead)] {
+        for then in ["altered", "then_update_b"] {
+            let dir = format!("{base}/rs_{n}_{then}");
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut t = Table::create(&dir).with_table_name("t").with_table_type(tt.clone()).with_record_key_fields(["id"]).with_ordering_fields(["v"]).create().await.unwrap();
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false), Field::new("d", DataType::Float64, false), Field::new("v", DataType::Int32, false)]));
+            let c: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vec!["a", "b"])), Arc::new(Float64Array::from(vec![9.995, 2.5])), Arc::new(Int32Array::from(vec![1, 1]))];
+            t.append([RecordBatch::try_new(schema, c).unwrap()]).await.unwrap();
+        }
+    }
+}
