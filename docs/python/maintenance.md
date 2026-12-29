@@ -166,7 +166,8 @@ deletes that write's files.
 A write begun with `start_commit` is different: if you kept every status of it, call `recommit` with
 them before any other write on the table. It completes the write at once. `rollback`, or an ordinary
 write after the 10 minutes, deletes its files, and so does a `recommit` for each status you leave out.
-If `pending_commits()` lists more writes whose statuses you kept, recommit all of them first.
+If `pending_commits()` lists more writes whose statuses you kept, recommit every one of them before any
+ordinary write.
 
 A write can also fail after the metadata table compacted its changes in. hudi-rs then refuses to
 roll it back, because the metadata table would still list its files, and later writes raise an
