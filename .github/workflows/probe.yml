@@ -1,0 +1,26 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  alter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.10'}
+      - run: |
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target MADE=$RUNNER_TEMP/made TABLES=$RUNNER_TEMP/tables; mkdir -p $MADE $TABLES $RUNNER_TEMP/w
+          t() { cargo test -p hudi-core --no-default-features --features arrow/chrono-tz --test $1 -- --nocapture > $RUNNER_TEMP/o.txt 2>&1 || echo "$1 failed"; grep -E "P23|panicked|test result" $RUNNER_TEMP/o.txt | cut -c1-900 | sed "s/^/[$2] /"; grep -A9 -E "^error" $RUNNER_TEMP/o.txt | head -40; }
+          git worktree add -q --detach $RUNNER_TEMP/main 0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a; cp crates/core/tests/zz_probe.rs crates/core/tests/zz/make.txt $RUNNER_TEMP/main/crates/core/tests/; cd $RUNNER_TEMP/main; mv crates/core/tests/make.txt crates/core/tests/zz_make.rs; t zz_make make; ls $MADE
+          cd $RUNNER_TEMP; pip -q install pyspark==3.5.5 setuptools
+          curl -sfLo rel.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/1.2.1/hudi-spark3.5-bundle_2.12-1.2.1.jar
+          export JAVA_HOME=$JAVA_HOME_17_X64 PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $PWD/rel.jar pyspark-shell"
+          cd w; python $GITHUB_WORKSPACE/crates/core/tests/zz/alter.py $TABLES $MADE 2>../e.txt | grep P22 || true; grep -E "Traceback|Error" ../e.txt | tail -5 | cut -c1-300; ls $TABLES
+          both() { cargo test -p hudi-core --no-default-features --features arrow/chrono-tz --test zz_probe -- --nocapture > $RUNNER_TEMP/o.txt 2>&1 || echo "$1 core failed"; grep -E "P24|panicked|test result" $RUNNER_TEMP/o.txt | sed "s/^.*P24/P24/; s/^/[$1] /"; grep -A9 -E "^error" $RUNNER_TEMP/o.txt | head -40; }
+          Z=$GITHUB_WORKSPACE/crates/core/tests
+          cd $RUNNER_TEMP/main; cp $Z/zz/df.txt crates/datafusion/tests/zz_df.rs; both main
+          cd $GITHUB_WORKSPACE; git worktree add -q --detach $RUNNER_TEMP/pr 9079a5a733db69a4f3e22c863c7036d83e8aa0ad; cd $RUNNER_TEMP/pr; cp $Z/zz_probe.rs crates/core/tests/; cp $Z/zz/df.txt crates/datafusion/tests/zz_df.rs; cargo clean -q -p hudi-core -p hudi-datafusion; both pr
+          for x in A:fix B1:b1 B2:b2; do git checkout -q -- crates; python $Z/zz/${x#*:}.py; both ${x%%:*}; done
