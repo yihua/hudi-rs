@@ -1,69 +1,54 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-#
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
-
-# Builds and imports the manylinux wheels with the release workflow's `dist` profile, whose LTO
-# link is where a profile-only break shows. CI's wheel job builds with `--release` to keep its
-# time down, so this runs on release branches, nightly and on demand instead of on every push.
-name: Release wheel check
+name: Measure docs.rs memory (throwaway)
 
 on:
   push:
-    branches:
-      - release/**
-  schedule:
-    - cron: '0 9 * * *'
-  workflow_dispatch:
+    branches: [ fp/docsrs-mem ]
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  manylinux-dist-wheel:
-    name: Build the manylinux wheel with the dist profile
+  docs:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-    runs-on: ${{ matrix.runner }}
+          - { crate: hudi-core, toolchain: nightly-2026-12-28, features: lance, max: 14G }
+          - { crate: hudi-core, toolchain: '1.95', features: lance, max: 14G }
+          - { crate: hudi, toolchain: nightly-2026-12-28, features: 'datafusion,lance', max: 14G }
+          - { crate: hudi-core, toolchain: nightly-2026-12-28, features: lance, max: 8G }
+          - { crate: hudi, toolchain: nightly-2026-12-28, features: 'datafusion,lance', max: 8G }
+    name: ${{ matrix.crate }} ${{ matrix.toolchain }} max ${{ matrix.max }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CRATE: ${{ matrix.crate }}
+      TC: ${{ matrix.toolchain }}
+      FEATURES: ${{ matrix.features }}
+      MAX: ${{ matrix.max }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-      - name: Build wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.target }}
-          command: build
-          args: --profile dist --strip -m python/Cargo.toml --out dist
-          manylinux: '2014'
-          before-script-linux: |
-            source .github/scripts/manylinux-build-deps.sh
-      - name: Import the built wheel
+      - name: Document the published crate and record its peak memory
         run: |
-          ls -l dist/*.whl
-          python -m pip install --upgrade pip
-          python -m pip install dist/*.whl
-          python -c "import hudi; print(hudi.__file__)"
+          sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler libprotobuf-dev
+          rustup toolchain install "$TC" --profile minimal
+          curl -sSfL -A 'release-check' "https://static.crates.io/crates/$CRATE/$CRATE-0.8.0-rc.1.crate" | tar xz
+          cd "$CRATE-0.8.0-rc.1"
+          rustc "+$TC" --version; nproc; free -m
+          cargo "+$TC" fetch
+          cat > /tmp/build.sh <<'SH'
+          cat /proc/self/cgroup | cut -d: -f3 > /tmp/cg
+          export DOCS_RS=1
+          exec cargo "+$TC" doc --lib --no-deps --no-default-features --features "$FEATURES" --target x86_64-unknown-linux-gnu -j 12
+          SH
+          sudo systemd-run --scope -q -p MemoryMax="$MAX" -p MemorySwapMax=0 \
+            sudo -u "$USER" -E env "PATH=$PATH" bash /tmp/build.sh > /tmp/build.log 2>&1 &
+          pid=$!; peak=0; big=0
+          while kill -0 $pid 2>/dev/null; do
+            cg=/sys/fs/cgroup$(cat /tmp/cg 2>/dev/null)
+            a=$(awk '$1=="anon"{print int($2/1048576)}' "$cg/memory.stat" 2>/dev/null || echo 0)
+            if [ "${a:-0}" -gt "$peak" ]; then peak=$a; at=$(ps -eo rss,args --sort=-rss | awk '/crate-name/{for(i=1;i<=NF;i++) if($i=="--crate-name"){print int($1/1024)" MiB "$(i+1); exit}}'); fi
+            sleep 0.3
+          done
+          wait $pid && r=ok || r=FAILED
+          tail -5 /tmp/build.log
+          echo "RESULT $CRATE $TC max=$MAX: $r, peak anon $peak MiB, largest process then: $at"
