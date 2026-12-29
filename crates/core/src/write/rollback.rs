@@ -238,16 +238,23 @@ async fn rollback_pending_instants(
         // Java reverts a completed target to inflight before deleting its
         // files; deleting them under a published commit would corrupt it.
         if completed.contains(&target.commit_time) {
-            return Err(CoreError::Unsupported(format!(
-                "pending rollback {rollback} targets completed instant {target}. Do not write with \
-                 Spark or another engine to clear this: it finishes the rollback and deletes the \
-                 rows of {target}. To keep them, stop all writers and check that the rows of \
-                 {target} can be read, then delete {rollback}.rollback.requested and \
-                 {rollback}.rollback.inflight in {timeline}. If a read fails or rows are missing, \
-                 see \"A pending rollback of a completed write\" in the concurrency guide",
-                rollback = rollback.timestamp,
-                target = target.commit_time,
-            )));
+            let (rollback, target) = (rollback.timestamp, target.commit_time);
+            return Err(CoreError::Unsupported(if kind == PendingKind::DataWrite {
+                format!(
+                    "pending rollback {rollback} targets completed instant {target}. Do not let \
+                     Spark or another engine write: it would finish the rollback and delete the \
+                     rows of {target}. If you asked for this rollback, finish it with the engine \
+                     you started it in. Otherwise stop all writers. If {timeline} has no \
+                     {rollback}.rollback.inflight, no file of {target} is deleted yet: delete \
+                     {rollback}.rollback.requested and write again. If it has one, see \"A pending \
+                     rollback of a completed write\" in docs/python/concurrency.md"
+                )
+            } else {
+                format!(
+                    "pending rollback {rollback} targets completed instant {target}; complete the \
+                     rollback with the engine that scheduled it"
+                )
+            }));
         }
         resumable.entry(target.commit_time).or_insert(rollback);
     }
@@ -315,9 +322,10 @@ async fn ensure_no_live_heartbeat(
     Err(CoreError::instant_lost(format!(
         "{action} {timestamp} is pending and its heartbeat is live, last stored {} ms ago (it \
          expires after {} ms): another writer is writing to the table. If that writer has \
-         stopped, for example because its process was killed, call rollback(\"{timestamp}\") on \
-         the table and write again. Do not call it while that writer may still run: it deletes \
-         that write's files",
+         stopped, for example because its process was killed, you need not wait. If you kept the \
+         statuses of a write begun with start_commit, call recommit(\"{timestamp}\", ...). \
+         Otherwise call rollback(\"{timestamp}\") and write again. The rollback deletes that \
+         write's files, so do not call it while the writer may still run",
         age.as_millis(),
         expiry.as_millis(),
         action = instant.action,
