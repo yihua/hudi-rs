@@ -7265,3 +7265,299 @@ async fn test_commit_schema_changed_after_first_check_refused() {
         assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
     }
 }
+
+const PROBE_WRITES: [&str; 6] = [
+    "upsert",
+    "delete",
+    "overwrite",
+    "append",
+    "staged, recommitted",
+    "staged, rolled back",
+];
+
+/// File names of a timeline folder, sorted, without its subfolders.
+fn probe_names(dir: &Path, timeline: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir.join(timeline)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The requested and inflight files of instants with no completed file.
+fn probe_pending(names: &[String]) -> Vec<String> {
+    let instant = |name: &str| name.split(['.', '_']).next().unwrap().to_string();
+    let completed: Vec<String> = names
+        .iter()
+        .filter(|name| name.contains('_'))
+        .map(|name| instant(name))
+        .collect();
+    names
+        .iter()
+        .filter(|name| name.starts_with(|c: char| c.is_ascii_digit()) && !name.contains('_'))
+        .filter(|name| !completed.contains(&instant(name)))
+        .cloned()
+        .collect()
+}
+
+struct ProbeState {
+    metadata_pending: Vec<String>,
+    data_pending: Vec<String>,
+    compactions: usize,
+    metadata_commits: usize,
+    active_commits: usize,
+}
+
+fn probe_state(dir: &Path) -> ProbeState {
+    let metadata = probe_names(dir, ".hoodie/metadata/.hoodie/timeline");
+    let data = probe_names(dir, ".hoodie/timeline");
+    let completed = |names: &[String], suffix: &str| {
+        names
+            .iter()
+            .filter(|name| name.contains('_') && name.ends_with(suffix))
+            .count()
+    };
+    ProbeState {
+        metadata_pending: probe_pending(&metadata),
+        data_pending: probe_pending(&data),
+        compactions: completed(&metadata, ".commit"),
+        metadata_commits: completed(&metadata, ".deltacommit"),
+        active_commits: completed(&data, "commit"),
+    }
+}
+
+fn probe_print(ctx: &str, step: &str, dir: &Path) -> ProbeState {
+    let state = probe_state(dir);
+    println!(
+        "PROBE {ctx} | {step} | compactions {} | metadata commits {} | active commits {} | \
+         metadata pending {:?} | data pending {:?}",
+        state.compactions,
+        state.metadata_commits,
+        state.active_commits,
+        state.metadata_pending,
+        state.data_pending
+    );
+    state
+}
+
+/// Append one row, once more after removing the heartbeats if one refuses it.
+async fn probe_append(ctx: &str, dir: &Path, table: &mut Table, id: &str) {
+    if let Err(error) = table.append([batch("la", &[(id, 5)])]).await {
+        println!("PROBE {ctx} | append {id} refused | {error}");
+        let _ = std::fs::remove_dir_all(dir.join(".hoodie/.heartbeat"));
+        table.append([batch("la", &[(id, 5)])]).await.unwrap();
+    }
+}
+
+async fn probe_rows(ctx: &str, step: &str, dir: &Path, rows: &[(String, i64)]) -> bool {
+    let mut correct = true;
+    for listing in ["true", "false"] {
+        let options = ReadOptions::new().with_hudi_option("hoodie.metadata.enable", listing);
+        let read = rows_with(dir, &options).await;
+        let same = read == rows;
+        println!("PROBE {ctx} | {step} | rows by metadata table {listing}: correct {same}");
+        if !same {
+            println!("PROBE {ctx} | {step} | read {read:?} | expected {rows:?}");
+        }
+        correct &= same;
+    }
+    correct
+}
+
+/// One case; returns what must hold for the case to say anything.
+async fn probe_case(
+    ctx: &str,
+    table_type: TableTypeValue,
+    write: &str,
+    fault: Option<(PutFault, &'static str)>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut table = create_table_with(dir, true, true, table_type).await;
+    table
+        .append([batch("sf", &[("a", 1), ("b", 2)])])
+        .await
+        .unwrap();
+
+    let staged = if write.starts_with("staged") {
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "x", "group-s", &[("x", 1)]).await;
+        Some((instant, status))
+    } else {
+        None
+    };
+    let plain = table.file_system_view.storage.object_store.clone();
+    let faulty = fault.map(|(fault, state)| {
+        let store = FaultyPutStore::new(plain.clone(), fault, move |path| {
+            let path = path.as_ref();
+            path.contains(".hoodie/metadata/.hoodie/timeline/") && path.ends_with(state)
+        });
+        set_store(&mut table, store.clone());
+        store
+    });
+    let mut result = match write {
+        "upsert" => table.upsert([batch("x", &[("x", 1)])]).await.map(|_| ()),
+        "delete" => {
+            let key = crate::index::HoodieKey {
+                record_key: "a".to_string(),
+                partition_path: partition("sf"),
+            };
+            table.delete_keys([key]).await.map(|_| ())
+        }
+        "overwrite" => table.overwrite([batch("x", &[("x", 1)])]).await.map(|_| ()),
+        "append" => table.append([batch("x", &[("x", 1)])]).await.map(|_| ()),
+        _ => {
+            let (instant, status) = staged.clone().unwrap();
+            table
+                .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+                .await
+                .map(|_| ())
+        }
+    };
+    println!("PROBE {ctx} | the write | {result:?}");
+    if faulty.as_ref().is_some_and(|store| store.is_armed()) {
+        problems.push(format!("{ctx}: the fault did not fire"));
+    }
+    if fault.is_some() && result.is_ok() {
+        println!("PROBE {ctx} | the write succeeded in spite of the fault");
+    }
+    probe_print(ctx, "after the write", dir);
+    println!(
+        "PROBE {ctx} | heartbeats after the write | {:?}",
+        probe_names(dir, ".hoodie/.heartbeat")
+    );
+    if let Some((instant, status)) = staged.filter(|_| result.is_err()) {
+        set_store(&mut table, plain.clone());
+        if write == "staged, recommitted" {
+            result = table
+                .recommit(&instant, vec![status], &schema(), &CommitOptions::default())
+                .await
+                .map(|_| ());
+            println!("PROBE {ctx} | recommit | {result:?}");
+        } else {
+            let rolled_back = table.rollback(&instant).await;
+            println!("PROBE {ctx} | rollback of the staged write | {rolled_back:?}");
+        }
+        probe_print(ctx, "after the staged write's end", dir);
+    }
+    drop(table);
+
+    let mut rows = match (&result, write) {
+        (Err(_), _) => expected(&[("a", 1), ("b", 2)]),
+        (Ok(()), "delete") => expected(&[("b", 2)]),
+        (Ok(()), "overwrite") => expected(&[("x", 1)]),
+        (Ok(()), _) => expected(&[("a", 1), ("b", 2), ("x", 1)]),
+    };
+    let options = [
+        ("hoodie.metadata.compact.max.delta.commits", "2"),
+        ("hoodie.keep.min.commits", "2"),
+        ("hoodie.keep.max.commits", "3"),
+    ];
+    let mut next = Table::new_with_options(dir.to_str().unwrap(), options)
+        .await
+        .unwrap();
+    for index in 0..8 {
+        let id = format!("n{index}");
+        probe_append(ctx, dir, &mut next, &id).await;
+        rows.push((id, 5));
+        probe_print(ctx, &format!("append {}", index + 1), dir);
+    }
+    rows.sort();
+    if !probe_rows(ctx, "after 8 appends", dir, &rows).await {
+        problems.push(format!("{ctx}: rows differ after 8 appends"));
+    }
+
+    next.upsert([batch("la", &[("n1", 6)])]).await.unwrap();
+    next.delete_keys([crate::index::HoodieKey {
+        record_key: "n0".to_string(),
+        partition_path: partition("la"),
+    }])
+    .await
+    .unwrap();
+    rows.retain(|(id, _)| id != "n0");
+    for row in rows.iter_mut().filter(|(id, _)| id == "n1") {
+        row.1 = 6;
+    }
+    let state = probe_print(ctx, "after an upsert and a delete", dir);
+    if fault.is_none() && state.compactions < 2 {
+        problems.push(format!("{ctx}: the control did not compact twice"));
+    }
+    if !probe_rows(ctx, "after an upsert and a delete", dir, &rows).await {
+        problems.push(format!("{ctx}: rows differ after an upsert and a delete"));
+    }
+
+    let mut left: Vec<&str> = state
+        .metadata_pending
+        .iter()
+        .map(|name| name.split('.').next().unwrap())
+        .collect();
+    left.dedup();
+    for instant in left {
+        let rolled_back = next.rollback(instant).await;
+        println!("PROBE {ctx} | public rollback of {instant} | {rolled_back:?}");
+    }
+    let state = probe_print(ctx, "after the public rollback", dir);
+
+    for name in &state.metadata_pending {
+        std::fs::remove_file(dir.join(".hoodie/metadata/.hoodie/timeline").join(name)).unwrap();
+        println!("PROBE {ctx} | deleted {name} by hand");
+    }
+    for index in 0..2 {
+        let id = format!("z{index}");
+        probe_append(ctx, dir, &mut next, &id).await;
+        rows.push((id, 5));
+        probe_print(
+            ctx,
+            &format!("append {} after the clean-up", index + 1),
+            dir,
+        );
+    }
+    rows.sort();
+    if !probe_rows(ctx, "at the end", dir, &rows).await {
+        problems.push(format!("{ctx}: rows differ at the end"));
+    }
+    problems
+}
+
+#[tokio::test]
+async fn test_probe_leftover_metadata_commit() {
+    let mut problems = Vec::new();
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for write in PROBE_WRITES {
+            let mut faults: Vec<Option<(PutFault, &'static str)>> = vec![None];
+            for state in [".requested", ".inflight"] {
+                for fault in [
+                    PutFault::LandedThenAlreadyExists,
+                    PutFault::LandedThenError,
+                    PutFault::NotLanded,
+                ] {
+                    faults.push(Some((fault, state)));
+                }
+            }
+            for fault in faults {
+                let ctx = match fault {
+                    Some((fault, state)) => format!("{table_type:?} | {write} | {fault:?} {state}"),
+                    None => format!("{table_type:?} | {write} | control"),
+                };
+                let case = probe_case(&ctx, table_type.clone(), write, fault);
+                match std::panic::AssertUnwindSafe(case).catch_unwind().await {
+                    Ok(found) => problems.extend(found),
+                    Err(_) => problems.push(format!("{ctx}: panicked")),
+                }
+            }
+        }
+    }
+    for problem in &problems {
+        println!("PROBLEM {problem}");
+    }
+    assert!(problems.is_empty(), "{} problems", problems.len());
+}
