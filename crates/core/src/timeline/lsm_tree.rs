@@ -356,12 +356,12 @@ pub(crate) fn archive_lookup_start(after: &str) -> String {
     let format = if after.len() == 14 {
         "%Y%m%d%H%M%S"
     } else {
-        "%Y%m%d%H%M%S%3f"
+        super::instant::INSTANT_FORMAT
     };
     chrono::NaiveDateTime::parse_from_str(after, format)
         .ok()
         .and_then(|time| time.checked_sub_signed(chrono::TimeDelta::hours(26)))
-        .map(|earlier| earlier.format("%Y%m%d%H%M%S%3f").to_string())
+        .map(|earlier| earlier.format(super::instant::INSTANT_FORMAT).to_string())
         .unwrap_or_default()
 }
 

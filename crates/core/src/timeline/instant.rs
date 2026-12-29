@@ -186,6 +186,36 @@ pub(crate) fn instant_time_sort_key(instant_time: &str) -> std::borrow::Cow<'_, 
     }
 }
 
+/// The format of a millisecond Hudi instant, `yyyyMMddHHmmssSSS`: the form
+/// instants are written and compared in outside the file name of a
+/// second-precision timeline.
+pub(crate) const INSTANT_FORMAT: &str = "%Y%m%d%H%M%S%3f";
+
+/// The instant one millisecond before `instant`, in [`INSTANT_FORMAT`].
+///
+/// A 14-digit (second-precision) instant is read as its first millisecond, so
+/// `20250713010500` gives `20250713010459999`. The result is always the
+/// 17-digit form, because a 14-digit string does not sort correctly against
+/// 17-digit instants (`"20250713010459" > "20250713010450000"`). An
+/// unparseable value, or one with no predecessor, is an error; callers that
+/// also carry non-date values (epoch millis) keep their own fallback.
+pub(crate) fn previous_instant(instant: &str) -> Result<String> {
+    let format = if instant.len() == 14 {
+        "%Y%m%d%H%M%S"
+    } else {
+        INSTANT_FORMAT
+    };
+    let time = NaiveDateTime::parse_from_str(instant, format).map_err(|err| {
+        CoreError::TimestampParsingError(format!("invalid instant '{instant}': {err}"))
+    })?;
+    let previous = time
+        .checked_sub_signed(TimeDelta::milliseconds(1))
+        .ok_or_else(|| {
+            CoreError::TimestampParsingError(format!("no instant precedes '{instant}'"))
+        })?;
+    Ok(previous.format(INSTANT_FORMAT).to_string())
+}
+
 /// The moment a local wall-clock time names, resolved as Java's `LocalDateTime.atZone` does:
 /// the earlier of two moments in the hour repeated when clocks go back, and, for a time
 /// skipped when clocks go forward, the moment it would be under the offset before the gap.
@@ -862,5 +892,33 @@ mod tests {
         // The premise: the set is not empty, so the assertion above is not
         // vacuously true.
         assert!(defaults.contains(&Action::Commit));
+    }
+
+    #[test]
+    fn previous_instant_steps_a_seventeen_digit_instant_by_a_millisecond() {
+        assert_eq!(
+            previous_instant("20250713010500000").unwrap(),
+            "20250713010459999"
+        );
+        assert_eq!(
+            previous_instant("20250713010501000").unwrap(),
+            "20250713010500999"
+        );
+    }
+
+    #[test]
+    fn previous_instant_widens_a_fourteen_digit_instant_to_milliseconds() {
+        let got = previous_instant("20250713010500").unwrap();
+        assert_eq!(got, "20250713010459999");
+        assert!(
+            got.as_str() < "20250713010500",
+            "{got} must sort below the input"
+        );
+    }
+
+    #[test]
+    fn previous_instant_rejects_an_unparseable_instant() {
+        assert!(previous_instant("not-an-instant").is_err());
+        assert!(previous_instant("00000000000000000").is_err());
     }
 }
