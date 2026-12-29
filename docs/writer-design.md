@@ -224,10 +224,10 @@ its MDT files while its data files are stored: no reader trusts the MDT files
 before the MDT deltacommit completes, nor the data files before the data
 commit, and the MDT deltacommit is completed only once both are stored.
 
-The first commit of an unpartitioned table also stores
-`.hoodie_partition_metadata` at the table root if it writes a file there and
-the root has none, before the commit completes, with `partitionDepth=0`. Later
-commits neither check nor store it. Java's metadata table bootstrap
+A commit that writes a file at the root of an unpartitioned table also stores
+`.hoodie_partition_metadata` there if it is missing, before the commit
+completes, with `partitionDepth=0`. Java's write handles do the same
+(`HoodiePartitionMetadata#trySave`). Its metadata table bootstrap
 (`HoodieBackedTableMetadataWriter#listAllPartitionsFromFilesystem`) lists the
 data files of a directory only if it holds that file, so without it a Spark
 write that builds the metadata table leaves the earlier rows out of default
@@ -241,11 +241,16 @@ not stored when any directory other than the root `.hoodie` holds partition
 metadata. Other directories, such as a checkpoint or `_temporary`, do not
 matter. The file still hides a partition that any writer creates later.
 
-The check lists the root and, recursively, each directory in it up to the first
-partition metadata. With the metadata table enabled it runs beside the MDT
-updates. Without it, and in a table below version 8, the commit waits for it.
-When a listing fails, the commit logs a warning and goes on without the file. A
-commit that fails can leave the file behind, which changes no reads.
+The first write on a handle looks for the file with one HEAD request beside its
+first listings, and the handle remembers a file it has seen or stored, so the
+check adds no round trip while the file is there. When it is missing, the
+commit lists the root and, recursively, each directory in it up to the first
+partition metadata, then stores the file. With the metadata table enabled these
+requests run beside the MDT updates. Without it, and in a table below version
+8, the commit waits for them. When a listing fails, the commit logs a warning
+and goes on without the file. A commit that fails can leave the file behind,
+which changes no reads. A handle does not store the file again if something
+else deletes it.
 
 MDT reads are **fenced by the data timeline** through the reader's
 `Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`). The
