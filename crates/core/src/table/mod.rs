@@ -888,7 +888,7 @@ impl Table {
         let storage = &self.file_system_view.storage;
         let file = ".hoodie/hoodie.properties";
         let backup = ".hoodie/hoodie.properties.backup";
-        for path in [file, backup, file] {
+        for path in [file] {
             let bytes = match storage.get_file_data(path).await {
                 Ok(bytes) => bytes,
                 Err(StorageError::ObjectStoreError(object_store::Error::NotFound { .. })) => {
