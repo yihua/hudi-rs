@@ -1,0 +1,15 @@
+name: Probe
+on: [push]
+permissions: {contents: read, actions: read}
+jobs:
+  steps:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.10'}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          set +e; cd $RUNNER_TEMP
+          for x in main:52526230325 pr:52555360265; do b=${x%%:*}; gh run download ${x#*:} -R apache/hudi-rs -n python-artifact-ubuntu-22.04-arm-3.10 -D w$b; python -m venv $b; $b/bin/pip -q install pyarrow $(find w$b -name "*.whl" | head -1); $b/bin/python $GITHUB_WORKSPACE/probe/probe.py $b 2>&1; done
