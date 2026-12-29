@@ -37,17 +37,21 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array,
     Int16Array, Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
     UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_ord::cmp;
-use arrow_schema::{DataType, Schema, TimeUnit};
-use parquet::basic::{ConvertedType, LogicalType, Type as PhysicalType};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use parquet::basic::{
+    ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
+};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics as ParquetStatistics;
 use parquet::schema::types::ColumnDescriptor;
+
+use crate::schema::batch_evolution::evolve_array;
 
 /// Column statistics pruning granularity level.
 ///
@@ -141,6 +145,23 @@ impl ColumnStatistics {
             data_type: data_type.clone(),
             min_value,
             max_value,
+        }
+    }
+
+    /// The bounds as the reader returns the column's values under `data_type`. A bound with
+    /// no value in `data_type` becomes unknown.
+    fn evolved_to(self, data_type: &DataType) -> Self {
+        let field = Arc::new(Field::new(&self.column_name, data_type.clone(), true));
+        let evolve = |bound: Option<ArrayRef>| {
+            bound
+                .and_then(|bound| evolve_array(&bound, &field).ok())
+                .filter(|bound| bound.is_valid(0))
+        };
+        Self {
+            min_value: evolve(self.min_value),
+            max_value: evolve(self.max_value),
+            data_type: data_type.clone(),
+            column_name: self.column_name,
         }
     }
 
@@ -306,7 +327,10 @@ fn row_group_column_stats<'a>(
 
         let (col_stats, all_null) = match col_chunk.statistics() {
             Some(stats) => (
-                if stats_can_bound(col_chunk.column_descr(), data_type) {
+                if let Some(stored) = stored_timestamp(col_chunk.column_descr(), data_type) {
+                    ColumnStatistics::from_parquet_statistics(col_name, &stored, stats)
+                        .evolved_to(data_type)
+                } else if stats_can_bound(col_chunk.column_descr(), data_type) {
                     ColumnStatistics::from_parquet_statistics(col_name, data_type, stats)
                 } else {
                     ColumnStatistics::new(col_name.to_string(), data_type.clone())
@@ -332,6 +356,27 @@ fn stats_can_bound(descr: &ColumnDescriptor, data_type: &DataType) -> bool {
         || (descr.physical_type() == PhysicalType::BYTE_ARRAY
             && descr.converted_type() != ConvertedType::DECIMAL
             && !matches!(descr.logical_type_ref(), Some(LogicalType::Decimal { .. })))
+}
+
+/// The timestamp type a column chunk is stored as, when its unit differs from `data_type`'s.
+fn stored_timestamp(descr: &ColumnDescriptor, data_type: &DataType) -> Option<DataType> {
+    let DataType::Timestamp(unit, _) = data_type else {
+        return None;
+    };
+    let (stored, is_utc) = match (descr.logical_type_ref(), descr.converted_type()) {
+        (Some(LogicalType::Timestamp(timestamp)), _) => {
+            let unit = match timestamp.unit {
+                ParquetTimeUnit::MILLIS => TimeUnit::Millisecond,
+                ParquetTimeUnit::MICROS => TimeUnit::Microsecond,
+                ParquetTimeUnit::NANOS => TimeUnit::Nanosecond,
+            };
+            (unit, timestamp.is_adjusted_to_u_t_c)
+        }
+        (None, ConvertedType::TIMESTAMP_MILLIS) => (TimeUnit::Millisecond, true),
+        (None, ConvertedType::TIMESTAMP_MICROS) => (TimeUnit::Microsecond, true),
+        _ => return None,
+    };
+    (stored != *unit).then(|| DataType::Timestamp(stored, is_utc.then(|| "UTC".into())))
 }
 
 /// Convert Parquet statistics to Arrow single-element arrays.

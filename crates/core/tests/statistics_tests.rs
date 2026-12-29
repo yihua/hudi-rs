@@ -1041,4 +1041,71 @@ mod type_changed_columns {
         assert!(keeps_file_for_text_filter(&plain, "b"));
         assert!(!keeps_file_for_text_filter(&plain, "c"));
     }
+
+    type Bounds = (Option<i64>, Option<i64>);
+
+    /// Footer bounds of the one-column file holding `stored`, as a table column of
+    /// `table_type` reads them.
+    fn bounds_read_as(stored: ArrayRef, table_type: DataType) -> Bounds {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("timestamps.parquet");
+        let field = Field::new("at", stored.data_type().clone(), false);
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![stored]).unwrap();
+        write_parquet_file(&batch, &path);
+        let schema = Schema::new(vec![Field::new("at", table_type.clone(), true)]);
+        let stats =
+            StatisticsContainer::from_parquet_metadata(&read_parquet_metadata(&path), &schema);
+        let value = |bound: &Option<ArrayRef>| {
+            bound.as_ref().map(|bound| {
+                assert_eq!(bound.data_type(), &table_type);
+                get_int64(&arrow_cast::cast(bound, &DataType::Int64).unwrap())
+            })
+        };
+        let at = &stats.columns["at"];
+        (value(&at.min_value), value(&at.max_value))
+    }
+
+    /// Bounds follow the value the reader returns: scaled between units, floored like Java
+    /// when a zone-less column loses precision, and unchanged for milliseconds that an old
+    /// writer labelled as microseconds.
+    #[test]
+    fn test_timestamp_footer_bounds_are_read_in_the_table_unit() {
+        use arrow_schema::TimeUnit::{Microsecond, Millisecond};
+        let utc = |unit| DataType::Timestamp(unit, Some("UTC".into()));
+        let local = |unit| DataType::Timestamp(unit, None);
+        let millis = |values: Vec<i64>| TimestampMillisecondArray::from(values);
+        let micros = |values: Vec<i64>| TimestampMicrosecondArray::from(values);
+
+        let cases: [(ArrayRef, DataType, Bounds); 5] = [
+            (
+                Arc::new(millis(vec![-2, 7]).with_timezone("UTC")),
+                utc(Microsecond),
+                (Some(-2000), Some(7000)),
+            ),
+            (
+                Arc::new(millis(vec![-2, 7])),
+                local(Microsecond),
+                (Some(-2000), Some(7000)),
+            ),
+            (
+                Arc::new(micros(vec![-1, 7999])),
+                local(Millisecond),
+                (Some(-1), Some(7)),
+            ),
+            (
+                Arc::new(micros(vec![-2, 7]).with_timezone("UTC")),
+                utc(Millisecond),
+                (Some(-2), Some(7)),
+            ),
+            (
+                Arc::new(millis(vec![1, i64::MAX]).with_timezone("UTC")),
+                utc(Microsecond),
+                (Some(1000), None),
+            ),
+        ];
+        for (stored, table_type, expected) in cases {
+            let label = format!("{} read as {table_type}", stored.data_type());
+            assert_eq!(bounds_read_as(stored, table_type), expected, "{label}");
+        }
+    }
 }
