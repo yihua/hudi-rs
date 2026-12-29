@@ -1915,7 +1915,7 @@ mod version_6_tests {
     }
 
     #[tokio::test]
-    async fn test_first_append_stores_the_root_partition_metadata() {
+    async fn test_append_stores_missing_root_partition_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let metadata = dir.path().join(".hoodie_partition_metadata");
         let mut table = version_6_table(dir.path()).await;
@@ -1927,7 +1927,15 @@ mod version_6_tests {
         assert_eq!(std::fs::read_to_string(&metadata).unwrap(), expected);
         table.append([id_batch(vec![3])]).await.unwrap();
         assert_eq!(std::fs::read_to_string(&metadata).unwrap(), expected);
-        assert_eq!(row_count(dir.path().to_str().unwrap()).await, 3);
+
+        std::fs::remove_file(&metadata).unwrap();
+        let later = table.append([id_batch(vec![4])]).await.unwrap();
+        let expected = format!(
+            "#partition metadata\ncommitTime={}\npartitionDepth=0\n",
+            later.requested_time.unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&metadata).unwrap(), expected);
+        assert_eq!(row_count(dir.path().to_str().unwrap()).await, 4);
     }
 
     #[tokio::test]

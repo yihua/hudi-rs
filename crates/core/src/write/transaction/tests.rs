@@ -7292,6 +7292,8 @@ async fn test_first_staged_file_at_the_root_stores_the_root_partition_metadata()
             let mut table =
                 create_table_with(dir.path(), metadata, false, table_type.clone()).await;
             let stored = dir.path().join(".hoodie_partition_metadata");
+            commit_into(&mut table, &[], "none").await;
+            assert!(!stored.exists(), "{ctx}: a commit of no files");
             let instant = commit_into(&mut table, &[""], "group-0").await;
             assert_eq!(
                 std::fs::read_to_string(&stored).unwrap(),
