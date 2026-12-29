@@ -2538,3 +2538,111 @@ async fn parity_n2_spark_savepoint_rs_honours() {
         assert_eq!(table_version(path), version.to_string());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Scenario O: the record index of an rs-created table across Spark writes. Spark
+// drops it unless the write enables it or, from Hudi 1.2, turns off the automatic
+// deletion; rs then goes on without it and does not build a new one.
+// ---------------------------------------------------------------------------
+
+// Spark 1.2.1 fails a write that compacted the metadata table before it
+// (apache/hudi#20812), so its writes here never compact it.
+const NO_METADATA_COMPACTION: &str = "hoodie.metadata.compact.max.delta.commits=50";
+const ENABLE_RECORD_INDEX: &str = "hoodie.metadata.global.record.level.index.enable=true";
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_o_record_index_across_spark_writes() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    let keeps_without_auto_delete = !env.bundle_jar.to_string_lossy().contains("-1.1.");
+    let settings = [
+        (None, false),
+        (Some(ENABLE_RECORD_INDEX), true),
+        (
+            Some("hoodie.metadata.auto.delete.partitions=false"),
+            keeps_without_auto_delete,
+        ),
+    ];
+    for (table_type, type_name) in [
+        (TableTypeValue::CopyOnWrite, "cow"),
+        (TableTypeValue::MergeOnRead, "mor"),
+    ] {
+        for (setting, kept) in settings {
+            let label = format!("[{type_name} {setting:?}]");
+            let dir = tempdir().unwrap();
+            let path = dir.path();
+            let mut table = rs_create(path, table_type.clone(), true).await;
+            table
+                .append([batch(&[
+                    row("a", Some("sf"), 1, 10),
+                    row("b", Some("nyc"), 1, 20),
+                ])])
+                .await
+                .unwrap();
+            assert!(has_record_index(path), "{label}");
+
+            let mut options = vec!["--write-option", NO_METADATA_COMPACTION];
+            if let Some(option) = setting {
+                options.extend(["--write-option", option]);
+            }
+            let rows = [row("a", Some("sf"), 2, 11), row("d", Some("sf"), 2, 40)];
+            spark_write_with(&env, path, "upsert", type_name, true, &rows, &options);
+            assert_eq!(
+                has_record_index(path),
+                kept,
+                "{label} after the spark write"
+            );
+
+            // A key that a kept index misses would be inserted a second time.
+            for ts in 3..5 {
+                let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+                table
+                    .upsert([batch(&[
+                        row("a", Some("sf"), ts, 10 + ts),
+                        row("d", Some("sf"), ts, 40 + ts),
+                        row("e", Some("nyc"), ts, 50 + ts),
+                    ])])
+                    .await
+                    .unwrap();
+                let expected = vec![
+                    row("a", Some("sf"), ts, 10 + ts),
+                    row("b", Some("nyc"), 1, 20),
+                    row("d", Some("sf"), ts, 40 + ts),
+                    row("e", Some("nyc"), ts, 50 + ts),
+                ];
+                assert_eq!(has_record_index(path), kept, "{label} after rs upsert {ts}");
+                assert_eq!(rs_read(path).await, expected, "{label} rs read {ts}");
+                assert_eq!(spark_read(&env, path), expected, "{label} spark read {ts}");
+            }
+
+            // Spark builds the index again when a later write enables it.
+            let enable = [
+                "--write-option",
+                NO_METADATA_COMPACTION,
+                "--write-option",
+                ENABLE_RECORD_INDEX,
+            ];
+            let rows = [row("f", Some("sf"), 5, 60)];
+            spark_write_with(&env, path, "upsert", type_name, true, &rows, &enable);
+            assert!(has_record_index(path), "{label} after spark enabled it");
+            let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+            let rows = [
+                row("a", Some("sf"), 6, 16),
+                row("b", Some("nyc"), 6, 26),
+                row("d", Some("sf"), 6, 46),
+                row("e", Some("nyc"), 6, 56),
+                row("f", Some("sf"), 6, 66),
+            ];
+            table.upsert([batch(&rows)]).await.unwrap();
+            assert_eq!(rs_read(path).await, rows, "{label} rs read at the end");
+            assert_eq!(
+                spark_read(&env, path),
+                rows,
+                "{label} spark read at the end"
+            );
+        }
+    }
+}
