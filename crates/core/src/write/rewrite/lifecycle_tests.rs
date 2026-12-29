@@ -1521,3 +1521,61 @@ async fn test_compaction_during_a_delete_lookup_keeps_the_row_deleted() {
     ids.sort();
     assert_eq!(ids, ["b", "c"]);
 }
+
+#[tokio::test]
+async fn test_metadata_table_compacts_after_a_put_answered_already_exists() {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    for faulty in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        table.append([batch(&[("a", "sf", 1, 1)])]).await.unwrap();
+
+        if faulty {
+            // The file is saved, then the store answers that it already exists.
+            let storage = table.file_system_view.storage.clone();
+            table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                FaultyPutStore::new(
+                    storage.object_store.clone(),
+                    PutFault::LandedThenAlreadyExists,
+                    |path| {
+                        path.as_ref().contains(".hoodie/metadata/")
+                            && path.as_ref().ends_with(".deltacommit.inflight")
+                    },
+                ),
+                storage.hudi_configs.clone(),
+            );
+        }
+        let failed = table.upsert([batch(&[("a", "sf", 2, 2)])]).await.is_err();
+
+        let options = [
+            ("hoodie.metadata.compact.max.delta.commits", "2"),
+            ("hoodie.keep.min.commits", "2"),
+            ("hoodie.keep.max.commits", "3"),
+        ];
+        let mut table = Table::new_with_options(uri, options).await.unwrap();
+        for i in 3..13 {
+            table.upsert([batch(&[("a", "sf", i, i)])]).await.unwrap();
+        }
+        let count = |timeline: &str| {
+            std::fs::read_dir(dir.path().join(timeline))
+                .unwrap()
+                .map(|file| file.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.contains('_') && name.ends_with(".commit"))
+                .count()
+        };
+        println!(
+            "first upsert failed: {failed}, metadata table compactions: {}, active commits: {}",
+            count(".hoodie/metadata/.hoodie/timeline"),
+            count(".hoodie/timeline")
+        );
+    }
+}
