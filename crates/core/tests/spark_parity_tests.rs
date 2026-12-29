@@ -1917,63 +1917,103 @@ async fn parity_p_open_handle_after_spark_drops_the_record_index() {
             .map(|i| row(&format!("k{i:03}"), Some("sf"), ts, ts * 1000 + i as i64))
             .collect()
     };
-    for (table_type, type_name) in [
-        (TableTypeValue::CopyOnWrite, "cow"),
-        (TableTypeValue::MergeOnRead, "mor"),
-    ] {
-        // Keys of the first and the second upsert after the Spark write.
-        for (first, second) in [(0..100, 100..200), (0..1, 1..2)] {
-            for reopen in [false, true] {
-                let label = format!("PROBE {type_name} first={first:?} reopen={reopen}");
-                let dir = tempdir().unwrap();
-                let path = dir.path();
-                let mut table = rs_create(path, table_type.clone(), true).await;
-                table.append([batch(&keys(0..200, 1))]).await.unwrap();
-                spark_write(&env, path, "upsert", type_name, true, &keys(0..1, 2));
-                let index_dir = path.join(".hoodie/metadata/record_index");
-                println!("{label}: index dir after spark: {}", index_dir.exists());
-                for (n, range) in [first.clone(), second.clone()].into_iter().enumerate() {
-                    if reopen {
-                        table = Table::new(path.to_str().unwrap()).await.unwrap();
-                    }
-                    let result = table.upsert([batch(&keys(range, 3 + n as i64))]).await;
-                    let shards = std::fs::read_dir(&index_dir)
-                        .map(|d| d.count())
-                        .unwrap_or(0);
-                    println!(
-                        "{label}: upsert {n}: {:?}, files in index dir {shards}",
-                        result.map(|r| format!(
-                            "updates {:?} inserts {:?}",
-                            r.num_updates, r.num_inserts
-                        ))
-                    );
+    let twice = |rows: &[Row]| {
+        let mut ids: Vec<&String> = rows.iter().map(|r| &r.0).collect();
+        ids.sort();
+        let total = ids.len();
+        ids.dedup();
+        total - ids.len()
+    };
+    let mut cells = Vec::new();
+    for type_name in ["cow", "mor"] {
+        for limit in ["default", "0"] {
+            for first in ["existing", "new"] {
+                for second in ["upsert", "delete"] {
+                    cells.push((type_name, limit, first, second, false));
                 }
-                let twice = |rows: &[Row]| {
-                    let mut ids: Vec<&String> = rows.iter().map(|r| &r.0).collect();
-                    ids.sort();
-                    let total = ids.len();
-                    ids.dedup();
-                    total - ids.len()
-                };
-                let open = table
-                    .read(&ReadOptions::new())
-                    .await
-                    .map(|batches| batches.iter().map(|b| b.num_rows()).sum::<usize>());
-                println!("{label}: expected 200, open handle rows {open:?}");
-                let rs = rs_read(path).await;
-                println!(
-                    "{label}: fresh handle rows {} twice {}",
-                    rs.len(),
-                    twice(&rs)
-                );
-                let spark = spark_read(&env, path);
-                println!(
-                    "{label}: spark rows {} twice {}",
-                    spark.len(),
-                    twice(&spark)
-                );
-                println!("{label}: fresh handle equals spark {}", rs == spark);
             }
         }
+        // Controls: the handle is reopened before each write.
+        cells.push((type_name, "0", "new", "upsert", true));
+        cells.push((type_name, "0", "new", "delete", true));
+    }
+    for (type_name, limit, first, second, reopen) in cells {
+        let label = format!(
+            "PROBE {type_name} small_file_limit={limit} first={first} second={second} reopen={reopen}"
+        );
+        let table_type = if type_name == "cow" {
+            TableTypeValue::CopyOnWrite
+        } else {
+            TableTypeValue::MergeOnRead
+        };
+        let options: Vec<(&str, &str)> = if limit == "0" {
+            vec![("hoodie.parquet.small.file.limit", "0")]
+        } else {
+            Vec::new()
+        };
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let mut table = rs_create_with(path, table_type, true, &options).await;
+        table.append([batch(&keys(0..200, 1))]).await.unwrap();
+        spark_write(&env, path, "upsert", type_name, true, &keys(0..1, 2));
+        let index_dir = path.join(".hoodie/metadata/record_index");
+        let shards = || {
+            std::fs::read_dir(&index_dir)
+                .map(|d| d.count())
+                .unwrap_or(0)
+        };
+        println!("{label}: index files after spark {}", shards());
+
+        // The second write touches keys the first did not write.
+        let (first_keys, second_keys, before) = if first == "new" {
+            (200..300, 0..100, 300)
+        } else {
+            (0..100, 100..200, 200)
+        };
+        if reopen {
+            table = Table::new_with_options(path.to_str().unwrap(), options.clone())
+                .await
+                .unwrap();
+        }
+        let result = table.upsert([batch(&keys(first_keys, 3))]).await;
+        println!(
+            "{label}: write 1 {:?}, index files {}",
+            result.map(|r| (r.num_updates, r.num_inserts, r.num_deletes)),
+            shards()
+        );
+        if reopen {
+            table = Table::new_with_options(path.to_str().unwrap(), options.clone())
+                .await
+                .unwrap();
+        }
+        let (result, expected) = if second == "upsert" {
+            (table.upsert([batch(&keys(second_keys, 4))]).await, before)
+        } else {
+            let keys = second_keys.map(|i| HoodieKey {
+                record_key: format!("k{i:03}"),
+                partition_path: "part=sf".to_string(),
+            });
+            (table.delete_keys(keys).await, before - 100)
+        };
+        println!(
+            "{label}: write 2 {:?}, index files {}",
+            result.map(|r| (r.num_updates, r.num_inserts, r.num_deletes)),
+            shards()
+        );
+        let open = table
+            .read(&ReadOptions::new())
+            .await
+            .map(|batches| batches.iter().map(|b| b.num_rows()).sum::<usize>());
+        let rs = rs_read(path).await;
+        let spark = spark_read(&env, path);
+        println!(
+            "{label}: RESULT expected {expected}, open handle {open:?}, fresh handle {} twice {}, \
+             spark {} twice {}, fresh equals spark {}",
+            rs.len(),
+            twice(&rs),
+            spark.len(),
+            twice(&spark),
+            rs == spark
+        );
     }
 }
