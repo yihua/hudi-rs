@@ -1,69 +1,92 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-#
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
-
-# Builds and imports the manylinux wheels with the release workflow's `dist` profile, whose LTO
-# link is where a profile-only break shows. CI's wheel job builds with `--release` to keep its
-# time down, so this runs on release branches, nightly and on demand instead of on every push.
-name: Release wheel check
+name: Check published rc (throwaway)
 
 on:
   push:
-    branches:
-      - release/**
-  schedule:
-    - cron: '0 9 * * *'
-  workflow_dispatch:
+    branches: [ fp/rc2-published ]
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  manylinux-dist-wheel:
-    name: Build the manylinux wheel with the dist profile
+  wheel:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
+          - { runner: ubuntu-24.04, python: '3.10' }
+          - { runner: ubuntu-22.04-arm, python: '3.13' }
+          - { runner: macos-15, python: '3.13' }
+          - { runner: macos-15-intel, python: '3.13' }
+          - { runner: windows-latest, python: '3.13' }
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install from pypi.org, then write and read a table
+        shell: bash
+        run: |
+          python -m pip install --only-binary=:all: --index-url https://pypi.org/simple "hudi==0.8.0rc2" pyarrow
+          cat > smoke.py <<'PY'
+          import importlib.metadata, os, platform, sys, tempfile
+          import pyarrow as pa
+          from hudi import HudiTable
+          path = os.path.join(tempfile.mkdtemp(), "t")
+          table = HudiTable.create(path, record_key="id")
+          table.append(pa.table({"id": ["a", "b"], "v": [1, 2]}))
+          table = HudiTable(path)
+          table.upsert(pa.table({"id": ["b", "c"], "v": [20, 3]}))
+          table.delete_keys(["a"])
+          rows = sorted((r["id"], r["v"]) for b in HudiTable(path).read() for r in b.to_pylist())
+          print("SMOKE", importlib.metadata.version("hudi"), sys.platform, platform.machine(), rows)
+          assert rows == [("b", 20), ("c", 3)], rows
+          PY
+          python smoke.py
+
+  script:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ ubuntu-24.04, macos-15 ]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - name: Build wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.target }}
-          command: build
-          args: --profile dist --strip -m python/Cargo.toml --out dist
-          manylinux: '2014'
-          before-script-linux: |
-            source .github/scripts/manylinux-build-deps.sh
-      - name: Import the built wheel
+      - name: Release script (exit 2 means that a check could not run, such as docs.rs)
         run: |
-          ls -l dist/*.whl
-          python -m pip install --upgrade pip
-          python -m pip install dist/*.whl
-          python -c "import hudi; print(hudi.__file__)"
+          code=0
+          ./release/verify_published_artifacts.sh 0.8.0-rc.2 || code=$?
+          echo "SCRIPT EXIT $code"
+          [ "$code" -ne 1 ]
+
+  crate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Build and run a program on the published crate
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler libprotobuf-dev
+          rustup toolchain install 1.95 --profile minimal && rustup default 1.95
+          cargo new app && cd app
+          cargo add hudi@=0.8.0-rc.2 --features datafusion
+          cargo add tokio --features full
+          cat > src/main.rs <<'RS'
+          use hudi::table::Table;
+          #[tokio::main]
+          async fn main() -> Result<(), Box<dyn std::error::Error>> {
+              let dir = std::env::temp_dir().join("rc_check");
+              let table = Table::create(dir.to_str().unwrap())
+                  .with_table_name("trips")
+                  .with_record_key_fields(["id"])
+                  .create()
+                  .await?;
+              println!("CRATE {}", table.table_name());
+              Ok(())
+          }
+          RS
+          CARGO_PROFILE_DEV_DEBUG=0 cargo run
+          cargo tree -i hudi-core | head -3
