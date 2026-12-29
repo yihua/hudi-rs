@@ -1,0 +1,32 @@
+name: Probe
+on: [push]
+permissions: {contents: read, actions: read}
+jobs:
+  legacy:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.10'}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          cd $RUNNER_TEMP && mkdir out
+          gh run download 52526230325 -R apache/hudi-rs -n python-artifact-ubuntu-22.04-arm-3.10 -D wmain
+          gh run download 52517936244 -R apache/hudi-rs -n python-artifact-ubuntu-22.04-arm-3.10 -D wpr
+          for v in main pr; do python -m venv $v && $v/bin/pip -q install pyarrow "$(find w$v -name '*.whl' | head -1)[datafusion]"; done
+          python -m venv v070 && v070/bin/pip -q install pyarrow 'hudi[datafusion]==0.7.0'
+          python -m venv rc1 && rc1/bin/pip -q install pyarrow 'hudi[datafusion]==0.8.0rc1'
+          python -m venv sp && sp/bin/pip -q install pyspark==3.5.5 setuptools
+          B=https://repo1.maven.org/maven2/org/apache/hudi
+          curl -sfLo rel.jar $B/hudi-spark3.5-bundle_2.12/1.2.1/hudi-spark3.5-bundle_2.12-1.2.1.jar
+          curl -sfLo util.jar $B/hudi-utilities-slim-bundle_2.12/1.2.1/hudi-utilities-slim-bundle_2.12-1.2.1.jar
+      - run: |
+          cd $RUNNER_TEMP; Z=$GITHUB_WORKSPACE/crates/core/tests/zz; O=$PWD/out
+          export JAVA_HOME=${JAVA_HOME_17_ARM64:-$JAVA_HOME_17_X64} PYSPARK_PYTHON=$PWD/sp/bin/python
+          export PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $PWD/rel.jar pyspark-shell"
+          sp/bin/python $Z/legacy.py $O write 2>e1.txt || { echo "P3 write script failed"; tail -30 e1.txt | cut -c1-300; }
+          for d in $O/v*/nondef/value_then_null; do grep -hE "payload|merge.mode|partial.update|table.version" $d/.hoodie/hoodie.properties | sed "s|^|P3 props $(echo $d | sed 's|.*/out/||'): |"; done
+          sp/bin/python $Z/legacy.py $O read 2>e2.txt || { echo "P3 read script failed"; tail -30 e2.txt | cut -c1-300; }
+          for f in $(find $O/v*/nondef/schema_default/.hoodie -name "*.deltacommit" | sort | head -9); do echo "P3 commit schema $(echo $f | sed 's|.*/out/||' | cut -c1-3) $(strings -n 6 $f | grep -o '"name":"n"[^}]*}' | head -1)"; done
+          for v in main pr; do $v/bin/python $Z/legacy.py $O $v; done
