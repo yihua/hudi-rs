@@ -1,0 +1,29 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  tables:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.10'}
+      - run: |
+          cd $RUNNER_TEMP; pip -q install pyspark==3.5.5 setuptools
+          curl -sfLo rel.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/1.2.1/hudi-spark3.5-bundle_2.12-1.2.1.jar
+          export JAVA_HOME=$JAVA_HOME_17_X64; jz() { export PYSPARK_SUBMIT_ARGS="--driver-memory 4g --driver-java-options -Duser.timezone=$1 --jars $RUNNER_TEMP/rel.jar pyspark-shell"; }
+          Z=$GITHUB_WORKSPACE/crates/core/tests/zz
+          for z in UTC America/Los_Angeles; do jz $z; mkdir -p w && (cd w && python $Z/write2.py $z $RUNNER_TEMP/tables/$(echo $z | tr / _) 2>../w.txt | grep CASE | sed "s|^|P6 written in $z |") || tail -20 w.txt; rm -rf w; done
+          for z in UTC America/Los_Angeles; do jz $z; python $Z/read_spark.py $z $RUNNER_TEMP/tables 2>r.txt | grep SPARK | sed 's/^/P6 /' || tail -20 r.txt; done
+      - run: |
+          export TABLES=$RUNNER_TEMP/tables CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          for x in main:0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a with1680:5f2351eff31923a880db486fc093f73ad71ec3e9 with1680and1737:b811e55dd45b0379f7e2a0ba82cbeae8120bbed3; do
+            export BUILD=${x%%:*}; W=$RUNNER_TEMP/$BUILD; git worktree add -q --detach $W ${x##*:}
+            cp crates/core/tests/zz_probe.rs $W/crates/core/tests/; cd $W; touch crates/core/src/lib.rs
+            cargo clean -q -p hudi-core 2>/dev/null || true
+            cargo test -p hudi-core --no-default-features --test zz_probe -- --nocapture > $RUNNER_TEMP/$BUILD.txt 2>&1 || echo "P6 $BUILD run failed"
+            grep -E "^P6|^error|panicked|test result" $RUNNER_TEMP/$BUILD.txt | cut -c1-900; cd $GITHUB_WORKSPACE
+          done
