@@ -1,0 +1,32 @@
+name: Probe
+on: [push]
+permissions: {contents: read, actions: read}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          cd $RUNNER_TEMP && mkdir out
+          gh run download 52230128048 -R apache/hudi-rs -n python-artifact-ubuntu-24.04-3.13 -D wmain
+          gh run download 52410696124 -R apache/hudi-rs -n python-artifact-ubuntu-24.04-3.13 -D wpr
+          for v in main pr; do python -m venv $v && $v/bin/pip -q install pyarrow numpy $(find w$v -name "*.whl" | head -1); done
+          python -m venv sp && sp/bin/pip -q install pyspark==4.1.4 numpy
+          curl -sfLo hudi.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark4.1-bundle_2.13/1.2.1/hudi-spark4.1-bundle_2.13-1.2.1.jar
+      - run: |
+          cd $RUNNER_TEMP; X=$GITHUB_WORKSPACE/crates/core/tests/zz/spark_floats.py; O=$RUNNER_TEMP/out; set -o pipefail
+          export JAVA_HOME=$JAVA_HOME_17_X64 PYSPARK_PYTHON=$RUNNER_TEMP/sp/bin/python PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $RUNNER_TEMP/hudi.jar pyspark-shell"
+          sp/bin/pip -q install pyarrow; main/bin/python $X $O write
+          sp/bin/python $X $O spark-write 2>e1.txt || { tail -40 e1.txt | cut -c1-300; exit 1; }
+          sp/bin/python $X $O spark 2>e2.txt || { tail -40 e2.txt | cut -c1-300; exit 1; }
+          main/bin/python $X $O main; pr/bin/python $X $O pr; main/bin/python $X $O compare
+      - if: always()
+        run: |
+          cd $RUNNER_TEMP; Z=$GITHUB_WORKSPACE/crates/core/tests/zz; O=$RUNNER_TEMP/out
+          export JAVA_HOME=$JAVA_HOME_17_X64 PYSPARK_PYTHON=$RUNNER_TEMP/sp/bin/python PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $RUNNER_TEMP/hudi.jar pyspark-shell"
+          sp/bin/python $Z/plain.py $O 2>e3.txt || tail -30 e3.txt | cut -c1-300
+          sp/bin/python $Z/spark_modes.py $O spark 2>e4.txt || tail -30 e4.txt | cut -c1-300
