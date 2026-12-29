@@ -1362,7 +1362,7 @@ mod tests {
         let after = crate::timeline::instant::Instant::parse_datetime(&latest, "UTC").unwrap();
         let at = |seconds| {
             (after + chrono::TimeDelta::seconds(seconds))
-                .format("%Y%m%d%H%M%S%3f")
+                .format(crate::timeline::instant::INSTANT_FORMAT)
                 .to_string()
         };
         let rows = vec![

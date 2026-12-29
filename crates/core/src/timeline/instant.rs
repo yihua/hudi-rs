@@ -195,8 +195,9 @@ pub(crate) const INSTANT_FORMAT: &str = "%Y%m%d%H%M%S%3f";
 ///
 /// A 14-digit (second-precision) instant is read as its first millisecond, so
 /// `20250713010500` gives `20250713010459999`. The result is always the
-/// 17-digit form, because a 14-digit string does not sort correctly against
-/// 17-digit instants (`"20250713010459" > "20250713010450000"`). An
+/// 17-digit form: a 14-digit string sorts before the 17-digit instants inside
+/// its own second (`"20250713010459" < "20250713010459500"`), so as an end
+/// bound it would leave the rest of that second out. An
 /// unparseable value, or one with no predecessor, is an error; callers that
 /// also carry non-date values (epoch millis) keep their own fallback.
 pub(crate) fn previous_instant(instant: &str) -> Result<String> {
