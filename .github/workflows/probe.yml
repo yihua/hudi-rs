@@ -1,0 +1,19 @@
+name: Probe
+on: [push]
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: git fetch -q https://github.com/apache/hudi-rs.git main pull/1698/head pull/1655/head
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: |
+          git config user.email probe@example.com; git config user.name probe
+          for v in main head with1655; do
+            git worktree add -q --detach $RUNNER_TEMP/$v $([ $v = main ] && echo fb5926919a9c656686f63d39a877d71aabc2042e || echo 743a500e250d38d20e2cc4479fad7b108c0f3a46)
+          done
+          git fetch -q https://github.com/apache/hudi-rs.git pull/1655/head:refs/heads/p1655 && (cd $RUNNER_TEMP/with1655 && git merge -q --no-edit p1655 && git log -1 --format=%p)
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          for v in main head with1655; do cp crates/core/tests/zz_probe.rs $RUNNER_TEMP/$v/crates/core/tests/; (cd $RUNNER_TEMP/$v && touch crates/core/src/lib.rs && WHO=$v cargo test -p hudi-core --no-default-features --test zz_probe -- --nocapture); done
