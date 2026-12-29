@@ -31,7 +31,9 @@ use crate::metadata::commit::HoodieCommitMetadata;
 use crate::metadata::replace_commit::{
     HoodieReplaceCommitMetadata, HoodieRequestedReplaceMetadata,
 };
-use crate::storage::fault::{BeforeRequestStore, DeleteFails, FaultyPutStore, PutFault};
+use crate::storage::fault::{
+    BeforeRequestStore, DeleteFails, FaultyPutStore, ListsByName, PutFault,
+};
 use crate::table::{QueryType, ReadOptions, Table};
 use crate::write::{
     AppendHandle, CommitOptions, CreateHandle, MergeHandle, StartCommitOptions, WriteOperationType,
@@ -1842,16 +1844,18 @@ async fn test_recommit_refuses_another_writes_completed_instant() {
 
 /// Another writer's action at a staged instant's time: a rollback of the staged
 /// instant is refused and leaves every file, the heartbeat and markers the two
-/// share included. Once the other write has completed, the handle that started
+/// share included. The names are listed in order, as S3 lists them: `commit` then
+/// comes before `logcompaction`, and the four files look like one failed write.
+/// Once the other write has completed, the handle that started
 /// the instant removes its own two timeline files, which would make a Java writer
 /// revert that write, and nothing else.
 #[tokio::test]
 async fn test_rollback_keeps_the_files_of_another_action_at_its_instant_time() {
     for (metadata, service, completes_as) in [
-        (false, "clustering", "replacecommit"),
-        (true, "clustering", "replacecommit"),
         (false, "logcompaction", "deltacommit"),
         (true, "logcompaction", "deltacommit"),
+        (false, "clustering", "replacecommit"),
+        (true, "clustering", "replacecommit"),
         (false, "replacecommit", "replacecommit"),
         (true, "replacecommit", "replacecommit"),
         (false, "indexing", "indexing"),
@@ -1868,8 +1872,11 @@ async fn test_rollback_keeps_the_files_of_another_action_at_its_instant_time() {
         let marker = dir
             .path()
             .join(format!(".hoodie/.temp/{instant}/city=la/c.marker.CREATE"));
-        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
-        std::fs::write(&marker, "").unwrap();
+        let data_file = dir.path().join("city=la/c");
+        for file in [&marker, &data_file] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
         let timeline = dir.path().join(".hoodie/timeline");
         let mut others = ["inflight", "requested"].map(|s| format!("{instant}.{service}.{s}"));
         others.sort();
@@ -1899,9 +1906,21 @@ async fn test_rollback_keeps_the_files_of_another_action_at_its_instant_time() {
 
         let mut restarted = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         for handle in [&mut restarted, &mut table] {
-            refused(handle.rollback(&instant).await.unwrap_err(), "deleted too");
-            assert_eq!(instant_files(&timeline, &instant), pending, "{ctx}");
-            assert!(heartbeat.exists(), "{ctx}");
+            let store = handle.file_system_view.storage.object_store.clone();
+            set_store(handle, Arc::new(ListsByName(store)));
+            let result = handle.rollback(&instant).await;
+            let left = (
+                data_file_names(dir.path()),
+                instant_files(&timeline, &instant),
+            );
+            assert_eq!(
+                left,
+                (data_files.clone(), pending.clone()),
+                "{ctx}: {result:?}"
+            );
+            assert!(marker.exists(), "{ctx}: {result:?}");
+            assert!(heartbeat.exists(), "{ctx}: {result:?}");
+            refused(result.unwrap_err(), "deleted too");
         }
 
         let completed = format!("{instant}_{instant}.{completes_as}");
