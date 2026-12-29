@@ -242,7 +242,7 @@ async fn rollback_pending_instants(
             return Err(CoreError::Unsupported(if kind == PendingKind::DataWrite {
                 format!(
                     "pending rollback {rollback} targets completed instant {target}. Do not let \
-                     Spark or another engine write to the table: it would finish the rollback and \
+                     Spark or another engine write to the table: that can finish the rollback and \
                      delete the rows of {target}. For the steps, see \"A pending rollback of a \
                      completed write\" in docs/python/concurrency.md"
                 )

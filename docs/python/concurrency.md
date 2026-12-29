@@ -39,11 +39,14 @@ Run the writes of one table from one process, one after another.
 A write can fail with `pending rollback <R> targets completed instant <T>`. This happens when another
 writer took a running write for a failed one and rolled it back, but stopped after that write had
 completed. Until it is cleared, `append`, `upsert`, `update`, `delete` and `overwrite` fail. **Do not
-clear it with a Spark write:** Spark finishes the rollback and deletes the rows of `<T>`, although that
-write reported success.
+clear it with a Spark write:** if `<T>` is the last completed write, Spark finishes the rollback and
+deletes the rows of `<T>`, although that write reported success. If another write completed after
+`<T>`, the Spark write fails and deletes nothing.
 
-If you started the rollback of `<T>` in Spark, to remove `<T>`, finish it there. Otherwise stop all
-writers, staged commits and compactions too, and look in `.hoodie/timeline` for
+If you started the rollback of `<T>` in Spark, to remove `<T>`, finish it there: call
+`rollback_to_instant` for `<T>` again. This works only if no other write completed after `<T>`.
+
+Otherwise stop all writers, staged commits and compactions too, and look in `.hoodie/timeline` for
 `<R>.rollback.inflight`. A rollback stores that file before it deletes anything.
 
 **It is not there:** no file of `<T>` is deleted. Delete `<R>.rollback.requested`, then run the write
