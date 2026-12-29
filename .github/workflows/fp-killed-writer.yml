@@ -44,5 +44,4 @@ jobs:
       - name: Kill a writer and recover
         run: |
           source .venv/bin/activate
-          git log --oneline -1 HEAD~1
           python -u fp/killed_staged.py
