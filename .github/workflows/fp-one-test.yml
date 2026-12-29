@@ -34,6 +34,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: New tests on main's code
         run: |
-          cargo test -p hudi-core --lib --no-default-features -- test_recommit_refuses_another test_recommit_of_a_completed test_rollback_keeps_the_files test_rollback_of_a_completed_compaction 2>&1 | tee out.log
-          grep -E "test result: .* [1-9][0-9]* (passed|failed)|[1-9][0-9]* failed" out.log
+          cargo test -p hudi-core --lib --no-default-features -- test_probe_other_action_files --nocapture 2>&1 | tee out.log
+          grep -c PROBE out.log
         shell: bash

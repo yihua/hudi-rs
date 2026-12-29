@@ -7588,3 +7588,101 @@ async fn test_commit_schema_changed_after_first_check_refused() {
         assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
     }
 }
+
+/// Prints what each call leaves of another action's files at its instant time.
+#[tokio::test]
+async fn test_probe_other_action_files() {
+    let cases = [
+        (false, "replacecommit"),
+        (false, "clustering"),
+        (true, "logcompaction"),
+        (true, "compaction"),
+        (true, "clustering"),
+    ];
+    for (mor, service) in cases {
+        for metadata in [false, true] {
+            for call in ["commit", "recommit", "resumed rollback", "next write"] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut table = if mor {
+                    create_mor_table(dir.path(), metadata, true).await
+                } else {
+                    create_table(dir.path(), metadata).await
+                };
+                let instant = table
+                    .start_commit(WriteOperationType::Upsert)
+                    .await
+                    .unwrap();
+                let status = stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await;
+                let timeline = dir.path().join(".hoodie/timeline");
+                let heartbeat = dir
+                    .path()
+                    .join(crate::write::heartbeat::heartbeat_path(&instant));
+                if call == "resumed rollback" {
+                    let store = table.file_system_view.storage.object_store.clone();
+                    set_store(
+                        &mut table,
+                        FaultyPutStore::new(store, PutFault::NotLanded, |path| {
+                            path.as_ref().ends_with(".rollback")
+                                && !path.as_ref().contains("/.hoodie/metadata/")
+                        }),
+                    );
+                    table.rollback(&instant).await.unwrap_err();
+                }
+                let data_file = dir.path().join("city=la/c");
+                let marker = dir
+                    .path()
+                    .join(format!(".hoodie/.temp/{instant}/city=la/c.marker.CREATE"));
+                let others = ["requested", "inflight"]
+                    .map(|state| timeline.join(format!("{instant}.{service}.{state}")));
+                for file in [&data_file, &marker, &heartbeat, &others[0], &others[1]] {
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, "").unwrap();
+                }
+                if call != "commit" {
+                    table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+                }
+                let store = table.file_system_view.storage.object_store.clone();
+                set_store(&mut table, Arc::new(ListsByName(store)));
+                let schema = if mor { mor_schema() } else { schema() };
+                let options = CommitOptions::default();
+                let result = match call {
+                    "commit" => table
+                        .commit(&instant, vec![status], &schema, &options)
+                        .await
+                        .map(|_| ()),
+                    "recommit" => table
+                        .recommit(&instant, vec![status], &schema, &options)
+                        .await
+                        .map(|_| ()),
+                    "resumed rollback" => table.rollback(&instant).await.map(|_| ()),
+                    _ => {
+                        std::fs::File::options()
+                            .write(true)
+                            .open(&heartbeat)
+                            .unwrap()
+                            .set_modified(
+                                std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+                            )
+                            .unwrap();
+                        table.append([batch("nyc", &[("b", 2)])]).await.map(|_| ())
+                    }
+                };
+                let result = result.map_err(|error| error.to_string());
+                let gone: Vec<&str> = [
+                    ("data file", &data_file),
+                    ("marker", &marker),
+                    ("heartbeat", &heartbeat),
+                    ("requested", &others[0]),
+                    ("inflight", &others[1]),
+                ]
+                .into_iter()
+                .filter(|(_, path)| !path.exists())
+                .map(|(name, _)| name)
+                .collect();
+                println!(
+                    "PROBE | mor={mor} | {service} | mdt={metadata} | {call} | {result:?} | gone: {gone:?}"
+                );
+            }
+        }
+    }
+}
