@@ -17,16 +17,23 @@
  * under the License.
  */
 //! Merge-on-read reads of log blocks built byte by byte, for block shapes no
-//! checked-in fixture carries: an older log block version and an Avro `enum`
-//! column that the base file stores as a string.
+//! checked-in fixture carries: an older log block version, an Avro `enum`
+//! column that the base file stores as a string, and UTC timestamps nested in a
+//! struct, a list and a map.
 
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use apache_avro::types::Value;
+use arrow::buffer::OffsetBuffer;
 use arrow::compute::concat_batches;
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::cast::AsArray;
+use arrow_array::types::TimestampMicrosecondType;
+use arrow_array::{
+    Array, ArrayRef, Int64Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+    TimestampMicrosecondArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::error::Result;
 use hudi_core::table::{ReadOptions, Table};
@@ -44,7 +51,11 @@ const AVRO_SCHEMA: &str = r#"{"type":"record","name":"EnumRecord","namespace":"t
 {"name":"_hoodie_file_name","type":["null","string"],"default":null},
 {"name":"id","type":"string"},
 {"name":"kind","type":{"type":"enum","name":"Kind","symbols":["A","B","C"]}},
-{"name":"ts","type":"long"}]}"#;
+{"name":"ts","type":"long"},
+{"name":"event","type":{"type":"record","name":"Event","fields":[
+  {"name":"at","type":{"type":"long","logicalType":"timestamp-micros"}},
+  {"name":"seen","type":{"type":"array","items":{"type":"long","logicalType":"timestamp-micros"}}},
+  {"name":"by","type":{"type":"map","values":{"type":"long","logicalType":"timestamp-micros"}}}]}}]}"#;
 
 const SYMBOLS: [&str; 3] = ["A", "B", "C"];
 
@@ -66,7 +77,48 @@ fn log_record(id: &str, kind: &str, ts: i64) -> Value {
         ("id".into(), Value::String(id.to_string())),
         ("kind".into(), Value::Enum(idx, kind.to_string())),
         ("ts".into(), Value::Long(ts)),
+        (
+            "event".into(),
+            Value::Record(vec![
+                ("at".into(), Value::TimestampMicros(ts)),
+                (
+                    "seen".into(),
+                    Value::Array(vec![Value::TimestampMicros(ts)]),
+                ),
+                (
+                    "by".into(),
+                    Value::Map([("k".to_string(), Value::TimestampMicros(ts))].into()),
+                ),
+            ]),
+        ),
     ])
+}
+
+/// `event` as a Parquet base file holds it, with each row's `ts` as all three timestamps.
+fn event_column(ts: Vec<i64>) -> ArrayRef {
+    let rows = ts.len();
+    let one_each = || OffsetBuffer::from_lengths(vec![1; rows]);
+    let times: ArrayRef = Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC"));
+    let required =
+        |name: &str, array: &ArrayRef| Arc::new(Field::new(name, array.data_type().clone(), false));
+    let keys: ArrayRef = Arc::new(StringArray::from(vec!["k"; rows]));
+    let entries = StructArray::from(vec![
+        (required("key", &keys), keys.clone()),
+        (required("value", &times), times.clone()),
+    ]);
+    let entry = Arc::new(Field::new("key_value", entries.data_type().clone(), false));
+    let seen: ArrayRef = Arc::new(ListArray::new(
+        required("element", &times),
+        one_each(),
+        times.clone(),
+        None,
+    ));
+    let by: ArrayRef = Arc::new(MapArray::new(entry, one_each(), entries, None, false));
+    Arc::new(StructArray::from(vec![
+        (required("at", &times), times),
+        (required("seen", &seen), seen),
+        (required("by", &by), by),
+    ]))
 }
 
 /// One log file holding a single Avro data block stamped `block_version`.
@@ -106,6 +158,7 @@ fn write_log_file(path: &Path, block_version: u32, records: &[(&str, &str, i64)]
 
 fn write_base_file(path: &Path, rows: &[(&str, &str, i64)]) -> u64 {
     let utf8 = |name| Field::new(name, DataType::Utf8, true);
+    let event = event_column(rows.iter().map(|r| r.2).collect());
     let schema = Arc::new(Schema::new(vec![
         utf8("_hoodie_commit_time"),
         utf8("_hoodie_commit_seqno"),
@@ -115,6 +168,7 @@ fn write_base_file(path: &Path, rows: &[(&str, &str, i64)]) -> u64 {
         Field::new("id", DataType::Utf8, false),
         Field::new("kind", DataType::Utf8, false),
         Field::new("ts", DataType::Int64, false),
+        Field::new("event", event.data_type().clone(), false),
     ]));
     let strings = |f: &dyn Fn(&(&str, &str, i64)) -> String| -> ArrayRef {
         Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
@@ -130,6 +184,7 @@ fn write_base_file(path: &Path, rows: &[(&str, &str, i64)]) -> u64 {
         Arc::new(Int64Array::from(
             rows.iter().map(|r| r.2).collect::<Vec<_>>(),
         )) as ArrayRef,
+        event,
     ];
     let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
     let mut writer = ArrowWriter::try_new(fs::File::create(path).unwrap(), schema, None).unwrap();
@@ -157,7 +212,8 @@ fn write_commit(root: &Path, file_name: &str, operation: &str, stat: serde_json:
 }
 
 /// A version 6 merge-on-read table: base rows `k0` and `k1`, then one log block
-/// that updates `k1` and inserts `k2`, all carrying the enum column `kind`.
+/// that updates `k1` and inserts `k2`, all carrying the enum column `kind` and the
+/// nested timestamps of `event`.
 fn create_table(root: &Path, block_version: u32) {
     fs::create_dir_all(root.join(".hoodie")).unwrap();
     let base_name = format!("{FILE_ID}_0-1-0_{BASE_INSTANT}.parquet");
@@ -246,5 +302,37 @@ async fn test_mor_read_merges_block_version_2_avro_data_block() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     create_table(dir.path(), 2);
     assert_eq!(read_id_and_kind(dir.path()).await?, expected());
+    Ok(())
+}
+
+/// Timestamps nested in a struct, a list and a map keep their values when log rows merge
+/// onto a base file, which names their zone `UTC`.
+#[tokio::test]
+async fn test_mor_read_merges_nested_utc_timestamps_from_log_block() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    create_table(dir.path(), 3);
+    let table = Table::new(dir.path().to_str().unwrap()).await?;
+    let batches = table.read(&ReadOptions::new()).await?;
+    let batch = concat_batches(&batches[0].schema(), &batches)?;
+
+    let ids = batch.column_by_name("id").unwrap().as_string::<i32>();
+    let event = batch.column_by_name("event").unwrap().as_struct();
+    let child = |name| event.column_by_name(name).unwrap();
+    let times = |array: &ArrayRef| {
+        let array = array.as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(array.timezone(), Some("UTC"));
+        array.values().to_vec()
+    };
+    let at = times(child("at"));
+    let mut rows: Vec<_> = (0..batch.num_rows())
+        .map(|i| {
+            let seen = times(&child("seen").as_list::<i32>().value(i));
+            let by = times(child("by").as_map().value(i).column(1));
+            (ids.value(i), at[i], seen, by)
+        })
+        .collect();
+    rows.sort();
+    let expected = [("k0", 1), ("k1", 2), ("k2", 2)].map(|(id, ts)| (id, ts, vec![ts], vec![ts]));
+    assert_eq!(rows, expected);
     Ok(())
 }
