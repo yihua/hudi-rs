@@ -1,0 +1,60 @@
+{
+ "nested-timestamp": [
+  [
+   "sql",
+   "create table nested_time (id string, ts bigint, event struct<at: timestamp>) using hudi tblproperties (type = 'mor', primaryKey = 'id', preCombineField = 'ts') location '/tmp/nested_time';\ninsert into nested_time select 'a', 1, named_struct('at', timestamp'2026-01-01 00:00:00');\nupdate nested_time set ts = 2 where id = 'a';\n"
+  ],
+  [
+   "python",
+   "from hudi import HudiTable\n\npath = \"/tmp/nested_time\"\nprint(sorted((row[\"id\"], row[\"ts\"]) for batch in HudiTable(path).read() for row in batch.to_pylist()))\n"
+  ]
+ ],
+ "struct-field-added": [
+  [
+   "sql",
+   "create table struct_field (id string, ts bigint, address struct<city: string>) using hudi tblproperties (type = 'mor', primaryKey = 'id', preCombineField = 'ts') location '/tmp/struct_field';\ninsert into struct_field select 'a', 1, named_struct('city', 'Oslo') union all select 'b', 1, named_struct('city', 'Rome');\nupdate struct_field set ts = 2 where id = 'a';\n"
+  ],
+  [
+   "python",
+   "row = spark.sql(\"select 'b' as id, 2L as ts, named_struct('city', 'Rome', 'zip', '00100') as address\")\noptions = {\"hoodie.table.name\": \"struct_field\", \"hoodie.datasource.write.operation\": \"upsert\"}\nrow.write.format(\"hudi\").options(**options).mode(\"append\").save(\"/tmp/struct_field\")\n"
+  ],
+  [
+   "python",
+   "from hudi import HudiTable\n\npath = \"/tmp/struct_field\"\nprint(sorted((row[\"id\"], row[\"ts\"]) for batch in HudiTable(path).read() for row in batch.to_pylist()))\n"
+  ]
+ ],
+ "open-table-cleaned-files": [
+  [
+   "sql",
+   "create table open_table (id string, v int) using hudi tblproperties (primaryKey = 'id') location '/tmp/open_table';\ninsert into open_table values ('a', 1), ('b', 1);\n"
+  ],
+  [
+   "python",
+   "from hudi import HudiTable\n\ntable = HudiTable(\"/tmp/open_table\")\n"
+  ],
+  [
+   "sql",
+   "set hoodie.clean.policy = KEEP_LATEST_FILE_VERSIONS;\nset hoodie.clean.fileversions.retained = 1;\nupdate open_table set v = 2;\nupdate open_table set v = 3;\n"
+  ],
+  [
+   "python",
+   "print(sum(batch.num_rows for batch in table.read()))\nprint(sum(batch.num_rows for batch in HudiTable(\"/tmp/open_table\").read()))\n"
+  ]
+ ],
+ "custom-delete-marker": [
+  [
+   "python",
+   "import pyarrow as pa\nfrom hudi import HudiTable\n\n\ndef rows(id, op):\n    return pa.table({\"id\": [id], \"op\": [op]})\n\n\noptions = {\"hoodie.payload.delete.field\": \"op\", \"hoodie.payload.delete.marker\": \"D\"}\nfor table_type in (\"cow\", \"mor\"):\n    path = f\"/tmp/marked_{table_type}\"\n    HudiTable.create(path, record_key=\"id\", table_type=table_type, hudi_options=options)\n    HudiTable(path).append(rows(\"a\", \"I\"))\n    HudiTable(path).upsert(rows(\"a\", \"D\"))\n    print(table_type, sorted((row[\"id\"], row[\"op\"]) for batch in HudiTable(path).read() for row in batch.to_pylist()))\n"
+  ]
+ ],
+ "partial-update-null": [
+  [
+   "python",
+   "options = {\n    \"hoodie.table.name\": \"partial\",\n    \"hoodie.datasource.write.recordkey.field\": \"id\",\n    \"hoodie.datasource.write.precombine.field\": \"ts\",\n    \"hoodie.datasource.write.payload.class\": \"org.apache.hudi.common.model.PartialUpdateAvroPayload\",\n}\nstored = spark.createDataFrame([(\"a\", 10, \"keep\")], \"id string, ts long, value string\")\nstored.write.format(\"hudi\").options(**options).mode(\"overwrite\").save(\"/tmp/partial\")\n"
+  ],
+  [
+   "python",
+   "import pyarrow as pa\nfrom hudi import HudiTable\n\nnew = pa.table({\"id\": [\"a\"], \"ts\": pa.array([20], pa.int64()), \"value\": pa.array([None], pa.string())})\nHudiTable(\"/tmp/partial\").upsert(new)\nprint([(row[\"id\"], row[\"ts\"], row[\"value\"]) for batch in HudiTable(\"/tmp/partial\").read() for row in batch.to_pylist()])\n"
+  ]
+ ]
+}
