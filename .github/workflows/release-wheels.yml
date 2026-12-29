@@ -13,12 +13,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { crate: hudi-core, toolchain: nightly-2026-12-28, features: lance, max: 14G }
+          - { crate: hudi-core, toolchain: nightly-2026-12-29, features: lance, max: 14G }
           - { crate: hudi-core, toolchain: '1.95', features: lance, max: 14G }
-          - { crate: hudi, toolchain: nightly-2026-12-28, features: 'datafusion,lance', max: 14G }
-          - { crate: hudi-core, toolchain: nightly-2026-12-28, features: lance, max: 8G }
-          - { crate: hudi, toolchain: nightly-2026-12-28, features: 'datafusion,lance', max: 8G }
-    name: ${{ matrix.crate }} ${{ matrix.toolchain }} max ${{ matrix.max }}
+          - { crate: hudi, toolchain: nightly-2026-12-29, features: 'datafusion,lance', max: 14G }
+          - { crate: hudi-core, toolchain: nightly-2026-12-29, features: lance, max: 8G }
+          - { crate: hudi, toolchain: nightly-2026-12-29, features: 'datafusion,lance', max: 8G }
+          - { crate: hudi-core, toolchain: nightly-2026-12-29, features: '', max: 14G }
+          - { crate: hudi, toolchain: nightly-2026-12-29, features: 'datafusion', max: 14G }
+    name: ${{ matrix.crate }} ${{ matrix.toolchain }} max ${{ matrix.max }} [${{ matrix.features }}]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -29,6 +31,7 @@ jobs:
     steps:
       - name: Document the published crate and record its peak memory
         run: |
+          set +e
           sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler libprotobuf-dev
           rustup toolchain install "$TC" --profile minimal
           curl -sSfL -A 'release-check' "https://static.crates.io/crates/$CRATE/$CRATE-0.8.0-rc.1.crate" | tar xz
@@ -36,7 +39,7 @@ jobs:
           rustc "+$TC" --version; nproc; free -m
           cargo "+$TC" fetch
           cat > /tmp/build.sh <<'SH'
-          cat /proc/self/cgroup | cut -d: -f3 > /tmp/cg
+          grep '^0::' /proc/self/cgroup | cut -d: -f3 > /tmp/cg
           export DOCS_RS=1
           exec cargo "+$TC" doc --lib --no-deps --no-default-features --features "$FEATURES" --target x86_64-unknown-linux-gnu -j 12
           SH
@@ -51,4 +54,5 @@ jobs:
           done
           wait $pid && r=ok || r=FAILED
           tail -5 /tmp/build.log
-          echo "RESULT $CRATE $TC max=$MAX: $r, peak anon $peak MiB, largest process then: $at"
+          echo "RESULT $CRATE $TC features=[$FEATURES] max=$MAX: $r, peak anon $peak MiB, largest process then: $at"
+          [ "$peak" -gt 0 ]
