@@ -7268,22 +7268,27 @@ async fn test_commit_schema_changed_after_first_check_refused() {
 
 /// A writer that does not see the heartbeat of a running write rolls that write
 /// back, and stops after it has completed: every later write refuses the
-/// rollback it leaves. The error names the files to delete, and warns of the
-/// engines that would finish the rollback. Once they are deleted, writes go on
-/// and no row is lost.
+/// rollback it leaves. The error says which files to delete. A rollback without
+/// an inflight file has deleted nothing. After one with it, the rows are written
+/// again. Either way no row is lost or stored twice.
 #[tokio::test]
 async fn test_a_pending_rollback_of_a_completed_write_says_how_to_keep_its_rows() {
-    for metadata in [true, false] {
-        let ctx = format!("metadata table: {metadata}");
+    for (metadata, reached_inflight) in [(true, false), (false, false), (true, true), (false, true)]
+    {
+        let ctx = format!("metadata table: {metadata}, reached inflight: {reached_inflight}");
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), metadata).await;
         let mut other = other_process(dir.path()).await;
-        let store = FaultyPutStore::new(
-            other.file_system_view.storage.object_store.clone(),
-            PutFault::NotLanded,
-            |path| path.as_ref().ends_with(".rollback.inflight"),
-        );
-        set_store(&mut other, store);
+        let inner = other.file_system_view.storage.object_store.clone();
+        if reached_inflight {
+            let store = DeleteFails(inner, |path| path.ends_with(".parquet"));
+            set_store(&mut other, Arc::new(store));
+        } else {
+            let store = FaultyPutStore::new(inner, PutFault::NotLanded, |path| {
+                path.as_ref().ends_with(".rollback.inflight")
+            });
+            set_store(&mut other, store);
+        }
         let heartbeats = dir.path().join(".hoodie/.heartbeat");
         let stops = async move {
             std::fs::remove_dir_all(heartbeats).unwrap();
@@ -7298,36 +7303,88 @@ async fn test_a_pending_rollback_of_a_completed_write_says_how_to_keep_its_rows(
             stops.boxed(),
         );
         set_store(&mut table, store.clone());
-        let completed = table.append([batch("sf", &[("a", 1)])]).await.unwrap();
+        let data = [batch("sf", &[("a", 1)]), batch("nyc", &[("b", 2)])];
+        let completed = table.append(data.clone()).await.unwrap();
         assert!(!store.is_armed(), "{ctx}");
         let completed = completed.requested_time.unwrap();
 
         let mut next = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-        let error = next.append([batch("sf", &[("b", 2)])]).await.unwrap_err();
+        let error = next.append([batch("sf", &[("c", 3)])]).await.unwrap_err();
         let timeline = dir.path().join(".hoodie/timeline");
-        let rollback = std::fs::read_dir(&timeline)
+        let pending: Vec<_> = std::fs::read_dir(&timeline)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .find(|name| name.ends_with(".rollback.requested"))
-            .unwrap();
-        let instant = rollback.trim_end_matches(".rollback.requested");
+            .filter(|name| name.contains(".rollback."))
+            .collect();
+        let rollback = pending[0].split('.').next().unwrap();
+        assert_eq!(pending.len(), 1 + usize::from(reached_inflight), "{ctx}");
         assert!(
             matches!(&error, CoreError::Unsupported(message)
-            if message.contains(&format!("deletes the rows of {completed}"))
-                && message.contains("Do not write with Spark")
-                && message.contains(&format!(
-                    "{rollback} and {instant}.rollback.inflight in .hoodie/timeline"
-                ))),
+            if message.contains(&format!("delete the rows of {completed}"))
+                && message.contains("Do not let Spark")
+                && message.contains(&format!("has no {rollback}.rollback.inflight"))
+                && message.contains(&format!("delete {rollback}.rollback.requested"))),
             "{ctx}: {error}"
         );
-        assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]), "{ctx}");
+        let written = expected(&[("a", 1), ("b", 2)]);
+        assert_eq!(rows(dir.path()).await, written, "{ctx}");
 
-        std::fs::remove_file(timeline.join(&rollback)).unwrap();
+        for name in &pending {
+            std::fs::remove_file(timeline.join(name)).unwrap();
+        }
+        if reached_inflight && !metadata {
+            // As if the rollback had stopped between two deletes.
+            std::fs::remove_dir_all(dir.path().join("city=nyc")).unwrap();
+            assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]), "{ctx}");
+        }
+        if reached_inflight {
+            next.upsert(data).await.unwrap();
+            assert_eq!(rows(dir.path()).await, written, "{ctx}");
+        }
+        next.append([batch("sf", &[("c", 3)])]).await.unwrap();
+        let all = expected(&[("a", 1), ("b", 2), ("c", 3)]);
+        assert_eq!(rows(dir.path()).await, all, "{ctx}");
+    }
+}
+
+/// A staged writer that stopped before its commit leaves a live heartbeat. The
+/// refusal of the next write names `recommit` for a caller that kept the
+/// statuses, which completes the instant at once, where a rollback would delete
+/// its rows.
+#[tokio::test]
+async fn test_a_live_heartbeat_of_a_stopped_staged_write_names_recommit() {
+    for metadata in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        drop(table);
+
+        let mut next = other_process(dir.path()).await;
+        let refusals = [
+            next.start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap_err(),
+            next.append([batch("sf", &[("b", 2)])]).await.unwrap_err(),
+        ];
+        for error in refusals {
+            let advice = format!("call recommit(\"{instant}\", ...)");
+            assert!(
+                is_conflict(&error, WriteConflictReason::InstantLost, &[&advice]),
+                "metadata table: {metadata}: {error}"
+            );
+        }
+        next.recommit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
         next.append([batch("sf", &[("b", 2)])]).await.unwrap();
         assert_eq!(
             rows(dir.path()).await,
             expected(&[("a", 1), ("b", 2)]),
-            "{ctx}"
+            "metadata table: {metadata}"
         );
     }
 }

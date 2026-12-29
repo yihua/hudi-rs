@@ -38,18 +38,23 @@ Run the writes of one table from one process, one after another.
 
 A write can fail with `pending rollback <R> targets completed instant <T>`. This happens when another
 writer took a running write for a failed one and rolled it back, but stopped after that write had
-completed. Until it is cleared, every hudi-rs write fails. **Do not clear it with a Spark write:**
-Spark finishes the rollback and deletes the rows of `<T>`, although that write reported success.
+completed. Until it is cleared, `append`, `upsert`, `delete` and `overwrite` fail. **Do not clear it
+with a Spark write:** Spark finishes the rollback and deletes the rows of `<T>`, although that write
+reported success.
 
-If you started the rollback of `<T>` yourself, in Spark, finish it there. Otherwise:
+If you started the rollback of `<T>` yourself, in Spark, finish it there. Otherwise stop all writers
+and look in `.hoodie/timeline` for `<R>.rollback.inflight`. A rollback stores that file before it
+deletes anything.
 
-1. Stop all writers.
-2. Read the whole table and look for the rows of `<T>`.
-3. Look in `.hoodie/timeline` for a completed file named `<T>_<completion time>.<action>`. If it is
-   there, delete `<R>.rollback.requested` and `<R>.rollback.inflight`. If it is not, keep them.
-4. If the read in step 2 returned the rows, you are done.
-5. If it failed with a missing file, or rows are missing, the rollback had already deleted files.
-   [Rebuild the metadata table](#rebuild-the-metadata-table), then write the rows of `<T>` again.
+- **It is not there:** no file of `<T>` is deleted. Delete `<R>.rollback.requested`, and write on.
+- **It is there:** files of `<T>` may be deleted. A read does not always show this: on a table without
+  a metadata table it returns the rows that are left, and for an updated key the old value.
+  1. Delete `<R>.rollback.requested` and `<R>.rollback.inflight`.
+  2. If the table has a metadata table, read the whole table. If the read fails with a missing file,
+     [rebuild the metadata table](#rebuild-the-metadata-table).
+  3. Run the write `<T>` again. `get_history()` shows its operation. Write its rows with `upsert`,
+     also if it was an `append`, so that rows that are still there are not stored twice. Repeat a
+     delete or an overwrite as it was.
 
 ### Rebuild the metadata table
 
@@ -60,7 +65,7 @@ find the rows by scanning the stored keys, which takes longer on a large table.
 1. Stop all writers.
 2. Call Spark's `delete_metadata_table` procedure.
 3. If the table is not partitioned, look for a `.hoodie_partition_metadata` file in its root folder.
-   Any Spark write creates it. If it is missing, do one Spark insert with
+   A Spark write that stores rows creates it. If it is missing, do one Spark insert with
    `hoodie.metadata.enable=false`. Without the file, reads return no rows after the next step.
 4. Call Spark's `create_metadata_table` procedure.
 5. Read the table with and without `hoodie.metadata.enable=false`. Both must return the same rows.
