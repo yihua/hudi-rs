@@ -1,0 +1,17 @@
+name: Probe
+on: [push]
+permissions: {contents: read, actions: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: |
+          set +e; export CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          for x in main:9a3730d79 pr:HEAD~1; do b=${x%%:*}; git fetch -q https://github.com/apache/hudi-rs.git main; git worktree add -q --detach $RUNNER_TEMP/$b ${x#*:}; cp probe/compat.rs $RUNNER_TEMP/$b/crates/core/tests/log_block_compat_tests.rs; python3 probe/patch.py $RUNNER_TEMP/$b probe/texttest.rs; cd $RUNNER_TEMP/$b; git log -1 --format="$b %h"; cargo clean -q -p hudi-core 2>/dev/null || true
+            for f in "" "--features arrow/chrono-tz"; do echo "== $b [$f]"; cargo test -p hudi-core --no-default-features $f --test log_block_compat_tests > $RUNNER_TEMP/r.txt 2>&1; grep -E -A4 "^test |^error|panicked|^test result" $RUNNER_TEMP/r.txt | sed "s/^/[$b] /" | cut -c1-500
+            cargo test -p hudi-core --no-default-features $f --lib test_reader_schema_converts_utc > $RUNNER_TEMP/r.txt 2>&1; grep -E -A4 "^test |^error|panicked|left:|right:" $RUNNER_TEMP/r.txt | sed "s/^/[$b] /" | cut -c1-700; done; cd $GITHUB_WORKSPACE; done
+        shell: bash
