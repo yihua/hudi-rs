@@ -34,6 +34,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: New tests on main's code
         run: |
-          cargo test -p hudi-core --lib --no-default-features -- test_probe_leftover_metadata_commit --nocapture 2>&1 | tee out.log
+          cargo test -p hudi-core --lib --no-default-features -- test_probe_leftover_with_a_record_index test_metadata_table_compacts_after_a_put_answered_already_exists --nocapture --test-threads=1 2>&1 | tee out.log
           grep -c "^PROBE" out.log
         shell: bash

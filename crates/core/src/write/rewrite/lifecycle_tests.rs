@@ -2948,3 +2948,218 @@ async fn dropped_compaction_whose_commit_put_lands_later() {
     assert_eq!(rows(&table).await, 1);
     assert_eq!(value_of(&table, "a").await, 20);
 }
+
+#[tokio::test]
+async fn test_metadata_table_compacts_after_a_put_answered_already_exists() {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    for faulty in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        table.append([batch(&[("a", "sf", 1, 1)])]).await.unwrap();
+
+        if faulty {
+            // The file is saved, then the store answers that it already exists.
+            let storage = table.file_system_view.storage.clone();
+            table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                FaultyPutStore::new(
+                    storage.object_store.clone(),
+                    PutFault::LandedThenAlreadyExists,
+                    |path| {
+                        path.as_ref().contains(".hoodie/metadata/")
+                            && path.as_ref().ends_with(".deltacommit.inflight")
+                    },
+                ),
+                storage.hudi_configs.clone(),
+            );
+        }
+        let failed = table.upsert([batch(&[("a", "sf", 2, 2)])]).await.is_err();
+
+        let options = [
+            ("hoodie.metadata.compact.max.delta.commits", "2"),
+            ("hoodie.keep.min.commits", "2"),
+            ("hoodie.keep.max.commits", "3"),
+        ];
+        let mut table = Table::new_with_options(uri, options).await.unwrap();
+        for i in 3..13 {
+            table.upsert([batch(&[("a", "sf", i, i)])]).await.unwrap();
+        }
+        let count = |timeline: &str| {
+            std::fs::read_dir(dir.path().join(timeline))
+                .unwrap()
+                .map(|file| file.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.contains('_') && name.ends_with(".commit"))
+                .count()
+        };
+        println!(
+            "first upsert failed: {failed}, metadata table compactions: {}, active commits: {}",
+            count(".hoodie/metadata/.hoodie/timeline"),
+            count(".hoodie/timeline")
+        );
+    }
+}
+
+fn probe_files(dir: &std::path::Path, part: &str, found: &mut Vec<String>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            probe_files(&path, part, found);
+        } else if path.to_string_lossy().contains(part) {
+            found.push(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// The hand clean-up on a table with a record index and column stats, and the
+/// effect at default settings.
+#[tokio::test]
+async fn test_probe_leftover_with_a_record_index() {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    let low = vec![
+        ("hoodie.metadata.compact.max.delta.commits", "2"),
+        ("hoodie.keep.min.commits", "2"),
+        ("hoodie.keep.max.commits", "3"),
+    ];
+    for (settings, options, writes) in [("low", low, 10), ("default", Vec::new(), 60)] {
+        for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+            for state in [None, Some(".requested"), Some(".inflight")] {
+                let ctx = format!("PROBE {settings} | {table_type:?} | {state:?}");
+                let dir = tempfile::tempdir().unwrap();
+                let uri = dir.path().to_str().unwrap();
+                let mut table = Table::create(uri)
+                    .with_table_name("t")
+                    .with_table_type(table_type.clone())
+                    .with_record_key_fields(["id"])
+                    .with_partition_fields(["city"])
+                    .with_ordering_fields(["ts"])
+                    .create()
+                    .await
+                    .unwrap();
+                table
+                    .append([batch(&[("a", "sf", 1, 1), ("b", "ny", 1, 1)])])
+                    .await
+                    .unwrap();
+                if let Some(state) = state {
+                    let storage = table.file_system_view.storage.clone();
+                    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+                        storage.base_url.as_ref().clone(),
+                        FaultyPutStore::new(
+                            storage.object_store.clone(),
+                            PutFault::LandedThenAlreadyExists,
+                            move |path| {
+                                path.as_ref().contains(".hoodie/metadata/")
+                                    && path.as_ref().ends_with(&format!(".deltacommit{state}"))
+                            },
+                        ),
+                        storage.hudi_configs.clone(),
+                    );
+                }
+                let result = table
+                    .upsert([batch(&[("a", "sf", 2, 2), ("lost", "la", 2, 2)])])
+                    .await;
+                println!("{ctx} | write ok {}", result.is_ok());
+                let names = |timeline: &str| {
+                    let mut names: Vec<String> = std::fs::read_dir(dir.path().join(timeline))
+                        .unwrap()
+                        .map(|file| file.unwrap().file_name().into_string().unwrap())
+                        .collect();
+                    names.sort();
+                    names
+                };
+                let metadata_timeline = ".hoodie/metadata/.hoodie/timeline";
+                println!("{ctx} | index partitions {:?}", names(".hoodie/metadata"));
+                let pending = || -> Vec<String> {
+                    let names = names(metadata_timeline);
+                    names
+                        .iter()
+                        .filter(|name| name.contains(".deltacommit."))
+                        .filter(|name| {
+                            let instant = name.split('.').next().unwrap();
+                            !names.iter().any(|n| n.starts_with(&format!("{instant}_")))
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let left = pending();
+                if let Some(first) = left.first() {
+                    let mut found = Vec::new();
+                    probe_files(dir.path(), first.split('.').next().unwrap(), &mut found);
+                    println!("{ctx} | every file naming the failed instant {found:?}");
+                }
+                let show = |step: &str| {
+                    let count = |timeline: &str, suffix: &str| {
+                        names(timeline)
+                            .iter()
+                            .filter(|name| name.contains('_') && name.ends_with(suffix))
+                            .count()
+                    };
+                    println!(
+                        "{ctx} | {step} | compactions {} | active commits {} | pending {}",
+                        count(metadata_timeline, ".commit"),
+                        count(".hoodie/timeline", "commit"),
+                        pending().len()
+                    );
+                };
+                let mut next = Table::new_with_options(uri, options.clone()).await.unwrap();
+                for i in 0..writes {
+                    let id = format!("k{i}");
+                    next.upsert([batch(&[
+                        ("a", "sf", 3 + i, i),
+                        (id.as_str(), "ny", 3 + i, i),
+                    ])])
+                    .await
+                    .unwrap();
+                }
+                show("after the writes");
+                for name in &left {
+                    std::fs::remove_file(dir.path().join(metadata_timeline).join(name)).unwrap();
+                }
+                for i in writes..writes + 3 {
+                    let id = format!("k{i}");
+                    next.upsert([batch(&[
+                        ("a", "sf", 3 + i, i),
+                        (id.as_str(), "ny", 3 + i, i),
+                    ])])
+                    .await
+                    .unwrap();
+                    show(&format!("write {} after the clean-up", i - writes + 1));
+                }
+                // An upsert of every key must find each one: no second copy.
+                let ids: Vec<String> = (0..writes + 3).map(|i| format!("k{i}")).collect();
+                let again: Vec<_> = ids.iter().map(|id| (id.as_str(), "ny", 999, 7)).collect();
+                next.upsert([batch(&again)]).await.unwrap();
+                let fresh = Table::new(uri).await.unwrap();
+                let wanted = ids.len() + 2 + usize::from(state.is_none());
+                let mut by_key = 0;
+                for id in ["a", "b", "k0", "k5", ids.last().unwrap().as_str()] {
+                    let options = ReadOptions::new().with_filters([("id", "=", id)]).unwrap();
+                    let batches = fresh.read(&options).await.unwrap();
+                    by_key += batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+                }
+                let listing =
+                    ReadOptions::new().with_hudi_option("hoodie.metadata.enable", "false");
+                let listed: usize = Table::new(uri)
+                    .await
+                    .unwrap()
+                    .read(&listing)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum();
+                println!(
+                    "{ctx} | rows {} by listing {listed} of {wanted} | found by key {by_key} of 5",
+                    rows(&fresh).await
+                );
+            }
+        }
+    }
+}
