@@ -1,0 +1,13 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+jobs:
+  variant:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          set -o pipefail
+          cargo test -p hudi-core --no-default-features --test zz_probe -- --nocapture > $RUNNER_TEMP/r.txt 2>&1 && c=0 || c=$?
+          grep -E -A2 "^P2|^error|panicked|^  *-->|test result" $RUNNER_TEMP/r.txt | cut -c1-900 || true; exit $c
