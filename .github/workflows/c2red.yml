@@ -1,0 +1,23 @@
+name: Timestamp filter proof
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_TEST_DEBUG: '0'}
+jobs:
+  red:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: '3a7aa679857480b6a72ffdf66750ce8d3ff58c4c', persist-credentials: false}
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler libclang-dev
+      - run: |
+          F=crates/core/src/statistics/mod.rs; T="cargo test --workspace --all-features --test table_read_filter_pushdown_tests"
+          show() { grep -E "^test |panicked|left:|right:|stored as|^error|Invalid" $1 | cut -c1-300 | sed "s/^/PROOF $2: /"; }
+          $T > a.txt 2>&1; show a.txt "with the fix"
+          git fetch -q --depth 1 https://github.com/apache/hudi-rs 0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a; git checkout -q FETCH_HEAD -- $F
+          if $T > b.txt 2>&1; then echo "PROOF passed without the fix"; exit 1; fi; show b.txt "without the fix"
+          git checkout -q HEAD -- $F; sed -i 's/evolve_array(&bound, &field).ok()/arrow_cast::cast(\&bound, field.data_type()).ok()/' $F; git diff --stat | cat; [ -n "$(git diff --name-only)" ] || exit 1
+          if $T > c.txt 2>&1; then echo "PROOF passed with a plain conversion"; exit 1; fi; show c.txt "plain conversion"
+          T2="cargo test -p hudi-core --no-default-features --test table_read_filter_pushdown_tests"; git checkout -q HEAD -- $F; $T2 > d.txt 2>&1 || true; show d.txt "with the fix, reduced features"
