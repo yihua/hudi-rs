@@ -54,7 +54,7 @@ rows of `<T>` missing, or with the old value of an updated key. Do all of these 
 write:
 
 1. Delete `<R>.rollback.requested` and `<R>.rollback.inflight`, both. With only one of them deleted,
-   later writes succeed or the error gives the wrong advice, and the loss stays hidden.
+   the loss stays hidden.
 2. If the table has a metadata table, [rebuild it](#rebuild-the-metadata-table), also when a read
    succeeds. The rollback may have changed only a part of it, and a repeated delete can then do
    nothing without an error.
@@ -63,8 +63,8 @@ write:
    - Write the rows of an `append` with `upsert`, so that rows that are still there are not stored
      twice. If it appended keys that were already in the table, an upsert would change those rows too:
      append only the rows that are missing.
-4. If other writes completed after `<T>`, step 3 may have put older values back over theirs. Run the
-   upserts, updates and deletes among them again, in their order.
+4. If other writes completed after `<T>`, a Spark insert of step 2 included, step 3 may have undone a
+   part of them. Run them again too, in their order and in the same way.
 5. Read the table and check the rows of `<T>`.
 
 ### Rebuild the metadata table
