@@ -103,6 +103,7 @@ pub struct PartitionPruner {
     schema: Arc<Schema>,
     is_hive_style: bool,
     is_url_encoded: bool,
+    drops_partition_fields: bool,
     is_partitioned: bool,
     and_filters: Vec<SchemableFilter>,
     /// The caller's own filters on `_hoodie_partition_path`. That column holds the path as
@@ -197,6 +198,9 @@ impl PartitionPruner {
             schema,
             is_hive_style,
             is_url_encoded,
+            drops_partition_fields: hudi_configs
+                .get_or_default(HudiTableConfig::DropsPartitionFields)
+                .into(),
             is_partitioned,
             and_filters,
             stored_path_filters,
@@ -211,6 +215,7 @@ impl PartitionPruner {
             schema: Arc::new(Schema::empty()),
             is_hive_style: false,
             is_url_encoded: false,
+            drops_partition_fields: false,
             is_partitioned: false,
             and_filters: Vec::new(),
             stored_path_filters: Vec::new(),
@@ -255,6 +260,18 @@ impl PartitionPruner {
         self.is_partitioned
     }
 
+    /// Whether a timestamp predicate on this partition needs the actual row value.
+    pub(super) fn needs_timestamp_recheck(&self, partition_path: &str) -> bool {
+        let filters = self.and_filters.iter().filter(|filter| {
+            matches!(filter.field.data_type(), DataType::Timestamp(..)) && !filter.values.is_empty()
+        });
+        let mut filters = filters.peekable();
+        filters.peek().is_some()
+            && self.parse_segments(partition_path).is_ok_and(|segments| {
+                filters.any(|filter| !segments.contains_key(filter.field.name()))
+            })
+    }
+
     /// Returns `true` if the partition path should be included based on the filters.
     pub fn should_include(&self, partition_path: &str) -> bool {
         if !self.matches_stored_path(partition_path) {
@@ -277,7 +294,8 @@ impl PartitionPruner {
                 // A null partition value satisfies no comparison, except that an empty
                 // `NOT IN` list excludes nothing.
                 Some(None) => filter.operator == ExprOperator::NotIn && filter.values.is_empty(),
-                None => true, // Include the partition when filtering field does not match any field in the partition
+                // An unknown value can match any predicate except an empty IN.
+                None => filter.operator != ExprOperator::In || !filter.values.is_empty(),
             }
         })
     }
@@ -434,12 +452,21 @@ impl PartitionPruner {
                     )
                     .then(|| SchemableFilter::cast_value(&[""], field.data_type()))
                     .transpose()?;
-                    return Ok((field.name().to_string(), empty));
+                    return Ok(Some((field.name().to_string(), empty)));
                 }
                 let value = decode(value)?;
+                // Spark writes local timestamps and can omit fractional seconds.
+                // Only the row has the exact timestamp unless the column was dropped.
+                if !self.drops_partition_fields
+                    && matches!(field.data_type(), DataType::Timestamp(..))
+                    && chrono::NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S%.f").is_ok()
+                {
+                    return Ok(None);
+                }
                 let scalar = SchemableFilter::cast_value(&[value.as_str()], field.data_type())?;
-                Ok((field.name().to_string(), Some(scalar)))
+                Ok(Some((field.name().to_string(), Some(scalar))))
             })
+            .filter_map(Result::transpose)
             .collect()
     }
 }
@@ -744,6 +771,52 @@ mod tests {
         assert!(includes(&[on_source, (path_field, "=", stored)], stored));
         assert!(!includes(&[on_source, (path_field, "=", other)], other));
         assert!(!includes(&[on_source, (path_field, "=", other)], stored));
+    }
+
+    #[test]
+    fn test_partition_pruner_spark_timestamp_paths() {
+        use crate::expr::filter::col;
+        let schema = Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("+00:00".into())),
+                true,
+            ),
+            Field::new("region", DataType::Utf8, false),
+        ]);
+        let filters = [
+            ts_filter(ExprOperator::Gt, "2024-01-01T10:00:00Z"),
+            Filter::try_from(("region", "=", "us")).unwrap(),
+        ];
+        let configs = create_hudi_configs(true, true);
+        let local = "ts=2024-01-01 02%3A00%3A00/region=us";
+        let dropped = HudiConfigs::new([
+            (IsHiveStylePartitioning, "true"),
+            (IsPartitionPathUrlencoded, "true"),
+            (HudiTableConfig::DropsPartitionFields, "true"),
+        ]);
+        let path_only = PartitionPruner::new(&filters, &schema, &dropped).unwrap();
+        assert!(!path_only.should_include(local));
+        assert!(path_only.should_include("ts=2024-01-01 12%3A00%3A00/region=us"));
+
+        let none = Vec::<String>::new();
+        let empty_in =
+            PartitionPruner::new(&[col("ts").in_list(none.clone())], &schema, &configs).unwrap();
+        assert!(!empty_in.should_include(local));
+        let empty_not_in =
+            PartitionPruner::new(&[col("ts").not_in_list(none)], &schema, &configs).unwrap();
+        assert!(empty_not_in.should_include(local));
+
+        let pruner = PartitionPruner::new(&filters, &schema, &configs).unwrap();
+        assert!(pruner.unapplied_filters().is_empty());
+        assert!(!pruner.should_include("ts=2024-01-01T10%3A00%3A00Z/region=us"));
+        assert!(!pruner.should_include("ts=2024-01-01 02%3A00%3A00/region=eu"));
+        assert!(!pruner.should_include("ts=__HIVE_DEFAULT_PARTITION__/region=us"));
+
+        // The writer's local time can be 02:00:00.5 for a row at 10:00:00.500Z.
+        assert!(pruner.should_include("ts=2024-01-01 02%3A00%3A00.5/region=us"));
+        assert!(pruner.should_include(local));
+        assert!(pruner.should_include("ts=2024-01-01 10%3A00%3A00/region=us"));
     }
 
     #[test]
