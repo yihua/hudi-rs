@@ -323,7 +323,8 @@ async fn ensure_no_live_heartbeat(
         "{action} {timestamp} is pending and its heartbeat is live, last stored {} ms ago (it \
          expires after {} ms): another writer is writing to the table. If that writer has \
          stopped, for example because its process was killed, you need not wait. If you kept the \
-         statuses of a write begun with start_commit, call recommit(\"{timestamp}\", ...). \
+         statuses of a write begun with start_commit, call recommit(\"{timestamp}\", ...) \
+         before any other write. \
          Otherwise call rollback(\"{timestamp}\") and write again. The rollback deletes that \
          write's files, so do not call it while the writer may still run",
         age.as_millis(),
