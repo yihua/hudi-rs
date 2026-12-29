@@ -370,6 +370,7 @@ async fn completion_holding(
     instant: &str,
     paths: &[&str],
 ) -> Result<Option<String>> {
+    let mut missing = "";
     for completed in completed_at(table, files, instant) {
         if paths.is_empty() {
             return Ok(completed.completion_time);
@@ -380,14 +381,15 @@ async fn completion_holding(
             .iter_write_stats()
             .filter_map(|(_, stat)| stat.path.as_deref())
             .collect();
-        if paths.iter().all(|path| committed.contains(path)) {
-            return Ok(completed.completion_time);
+        match paths.iter().find(|path| !committed.contains(*path)) {
+            Some(&path) => missing = path,
+            None => return Ok(completed.completion_time),
         }
     }
     Err(CoreError::instant_lost(format!(
-        "cannot commit {instant}: it is completed by a commit without these files; another write \
-         completed at its instant time, or it was committed with other statuses. Read the table \
-         before writing these rows again: reads may already return them"
+        "cannot commit {instant}: it is completed by a commit that does not hold {missing}; \
+         another write completed at its instant time, or it was committed with other statuses. \
+         Read the table before writing rows of these statuses again: reads may already return them"
     )))
 }
 
@@ -765,8 +767,8 @@ pub(crate) async fn commit(
         let files = timeline_files(table).await?;
         let state = commit_state(table, &files, instant);
         if matches!(state, CommitState::Completed) && recommit {
-            drop(locked);
             let completion = completion_holding(table, &files, instant, &paths).await;
+            drop(locked);
             // The instant has completed, so its heartbeat guards nothing.
             table.heartbeats.stop(instant).await;
             let completion = completion?;

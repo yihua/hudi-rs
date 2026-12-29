@@ -202,6 +202,20 @@ def test_recommit_from_pickled_statuses_after_reopening(tmp_path):
     assert snapshot(reopened) == {"seed": 0, "a": 1}
 
 
+def test_recommit_with_a_file_the_commit_lacks_raises_instant_lost(tmp_path):
+    table = new_table(tmp_path)
+    instant = table.start_commit("insert")
+    files = [("group-0", rows(("a", 1))), ("group-1", rows(("b", 2)))]
+    first, second = stage_in_workers(table, instant, files)
+    table.commit(instant, [first], SCHEMA)
+
+    reopened = HudiTable(table.base_url)
+    with pytest.raises(HudiWriteConflictError, match=second.path) as conflict:
+        reopened.recommit(instant, [first, second], SCHEMA)
+    assert conflict.value.reason == "instant_lost"
+    assert snapshot(reopened) == {"seed": 0, "a": 1}
+
+
 def test_rollback_deletes_staged_files_and_the_instant(tmp_path):
     table = new_table(tmp_path)
     instant = table.start_commit("insert")
