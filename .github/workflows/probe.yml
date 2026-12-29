@@ -1,0 +1,16 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  gold:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y protobuf-compiler clang libclang-dev >/dev/null
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          for x in pr:62a0d8cf83c405d209cd0d48003383ec1ce122fb main:0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a; do b=${x%%:*}; git worktree add -q --detach $RUNNER_TEMP/$b ${x#*:}; cd $RUNNER_TEMP/$b; cargo clean -q -p hudi-core 2>/dev/null || true
+            for f in "" "--features arrow/chrono-tz"; do cargo test -p hudi-core $f --test gold_parity_tests > $RUNNER_TEMP/o.txt 2>&1 || true; echo "P9 $b gold parity [$f] | $(grep -E '^test result' $RUNNER_TEMP/o.txt) | $(grep -E '^test .*FAILED' $RUNNER_TEMP/o.txt | tr '\n' ';')"; grep -E "Only offset-based|chrono-tz|Parser error" $RUNNER_TEMP/o.txt | sort | uniq -c | sort -rn | head -3 | cut -c1-300 | sed 's/^/P9    /'; grep -A6 -E "^error" $RUNNER_TEMP/o.txt | head -20; done; cd $GITHUB_WORKSPACE; done
