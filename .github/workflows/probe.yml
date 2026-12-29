@@ -1,0 +1,23 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: |
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target; Z=$GITHUB_WORKSPACE/crates/core/tests/zz
+          for x in main:0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a:no pr:71195cd66dfc049038e8811762b0fe33e647a4e0:no prfix:71195cd66dfc049038e8811762b0fe33e647a4e0:yes; do
+            IFS=: read B S FIX <<< "$x"; W=$RUNNER_TEMP/$B; git worktree add -q --detach $W $S; cd $W; [ $FIX = no ] || python3 -I $Z/fix.py
+            cp $Z/plain.txt crates/core/tests/zz_plain.rs; [ $FIX = no ] || cp $GITHUB_WORKSPACE/crates/core/tests/zz_probe.rs crates/core/tests/
+            cargo clean -q -p hudi-core 2>/dev/null || true
+            T="--test zz_plain"; [ $FIX = no ] || T="$T --test zz_probe"
+            cargo test -p hudi-core --no-default-features --features arrow/chrono-tz $T -- --nocapture --test-threads=1 > $RUNNER_TEMP/$B.txt 2>&1 || echo "$B run failed"
+            grep -E "REPRO|^error|panicked|test result" $RUNNER_TEMP/$B.txt | cut -c1-600 | sed "s/^/[$B] /"; grep -A9 -E "^error" $RUNNER_TEMP/$B.txt | head -40
+            [ $FIX = no ] || { cargo test -p hudi-core --no-default-features --features arrow/chrono-tz --lib schema:: 2>&1 | grep -E "^test result|FAILED" | sed "s/^/[$B lib] /"; cargo test -p hudi-core --no-default-features --features arrow/chrono-tz --test table_read_dropped_partition_columns_tests --test table_read_tests 2>&1 | grep -E "^test result|FAILED" | sed "s/^/[$B tests] /"; }
+            cd $GITHUB_WORKSPACE
+          done

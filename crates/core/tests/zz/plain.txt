@@ -1,0 +1,25 @@
+use arrow_array::{Int64Array, RecordBatch, StringArray};
+use futures::TryStreamExt;
+use hudi_core::config::table::TableTypeValue;
+use hudi_core::table::{ReadOptions, Table};
+use std::sync::Arc;
+#[tokio::test]
+async fn zz_plain() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut t = Table::create(uri).with_table_name("t").with_table_type(TableTypeValue::MergeOnRead).with_record_key_fields(["id"]).create().await.unwrap();
+    let b = |ids: Vec<&str>, v: Vec<i64>| RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("id", arrow_schema::DataType::Utf8, false), arrow_schema::Field::new("v", arrow_schema::DataType::Int64, false)])),
+        vec![Arc::new(StringArray::from(ids)), Arc::new(Int64Array::from(v))]).unwrap();
+    t.append([b(vec!["a", "b"], vec![1, 1])]).await.unwrap();
+    t.upsert([b(vec!["a"], vec![2])]).await.unwrap();
+    let count = |r: Result<Vec<RecordBatch>, hudi_core::error::CoreError>| match r { Ok(b) => format!("{} rows", b.iter().map(|b| b.num_rows()).sum::<usize>()), Err(e) => format!("ERROR {e}") };
+    for merge in ["payload_combine", "skip_merge"] {
+        let t = Table::new_with_options(uri, [("hoodie.datasource.merge.type", merge)]).await.unwrap();
+        for p in [vec![], vec!["id"]] {
+            let o = ReadOptions::new().with_projection(p.clone());
+            let s = match t.read_stream(&o).await { Ok(s) => count(s.try_collect().await), Err(e) => format!("ERROR {e}") };
+            println!("REPRO plain table | {merge} | columns {p:?} | read {} | stream {s}", count(t.read(&o).await));
+        }
+    }
+}
