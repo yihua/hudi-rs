@@ -869,16 +869,7 @@ impl Table {
             beside
         );
         let (properties, _) = properties?;
-        if !properties.contains_key(HudiTableConfig::TableName.as_ref()) {
-            return Err(CoreError::Write(format!(
-                "cannot write to '{}': its .hoodie/hoodie.properties has no {}, as after an \
-                 interrupted update of the file",
-                self.base_url(),
-                HudiTableConfig::TableName.as_ref()
-            )));
-        }
         if self.adopt_metadata_partitions(&properties) {
-            self.validate_configs_for_write()?;
             crate::write::metadata::ensure_supported_metadata_layout(self).await?;
         } else {
             layout?;
@@ -896,7 +887,6 @@ impl Table {
         let keys = [
             HudiTableConfig::MetadataTablePartitions.as_ref(),
             crate::write::metadata::INFLIGHT_PARTITIONS_KEY,
-            crate::write::metadata::INDEX_DEFINITION_PATH_KEY,
         ];
         if keys
             .iter()
