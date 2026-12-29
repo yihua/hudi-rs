@@ -549,15 +549,12 @@ impl Decoder {
             log::debug!("partial-update block: decoding at its own schema, not the table's");
         }
         let setup = self.avro_block_setup(writer_schema_json, is_partial, narrow)?;
-        let mut decoder = AvroBlockDecoder::try_new_with_registered(
+        AvroBlockDecoder::try_new_with_registered(
             &setup.registered,
             setup.reader_schema_json.as_deref(),
+            setup.rewrite_to.clone(),
             batch_rows,
-        )?;
-        if let Some(rewrite_to) = &setup.rewrite_to {
-            decoder = decoder.with_rewrite_to(rewrite_to.clone());
-        }
-        Ok(decoder)
+        )
     }
 
     /// Everything a block's decoder is built from except the decoder itself:

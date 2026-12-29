@@ -90,7 +90,7 @@ impl HFileBaseFileReader {
         let registered = RegisteredWriterSchema::new(&json)
             .map_err(|e| StorageError::Creation(format!("{e}")))?;
         let decoder =
-            AvroBlockDecoder::try_new_with_registered(&registered, None, DECODE_BATCH_SIZE)
+            AvroBlockDecoder::try_new_with_registered(&registered, None, None, DECODE_BATCH_SIZE)
                 .map_err(|e| StorageError::Creation(format!("{e}")))?;
         let schema = decoder.schema();
         Ok((schema, decoder, registered))
@@ -349,8 +349,10 @@ async fn decode_window(
     // half of the cost and is immutable.
     let mut decoder = match decoder {
         Some(decoder) => decoder,
-        None => AvroBlockDecoder::try_new_with_registered(registered, None, DECODE_BATCH_SIZE)
-            .map_err(|e| StorageError::Creation(format!("{e}")))?,
+        None => {
+            AvroBlockDecoder::try_new_with_registered(registered, None, None, DECODE_BATCH_SIZE)
+                .map_err(|e| StorageError::Creation(format!("{e}")))?
+        }
     };
     let mut batches: Vec<RecordBatch> = Vec::new();
     for record in &records {
