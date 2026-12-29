@@ -1,0 +1,29 @@
+name: Full Rust tests
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_TEST_DEBUG: '0'}
+jobs:
+  full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ['7324c7088638a410e46e334b12f6b0784a5d3ab2', '1fd355385be001d41490040b8b6ad0d98eb72093', 'f6a57514f707c00f86cc93ded88461dd9bc7547a']
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: '${{ matrix.ref }}', persist-credentials: false}
+      - run: |
+          git log --oneline -1
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler libclang-dev
+      - run: cargo test --no-fail-fast --all-targets --all-features --workspace
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with: {repository: apache/hudi-rs, ref: '0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a', persist-credentials: false}
+      - run: sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler
+      - name: main with the reduced features fails the same two tests
+        run: cargo test -p hudi-core --no-default-features --test gold_parity_tests --no-fail-fast 2>&1 | grep -E "test .*(ok|FAILED)$|test result|error" | cut -c1-200
