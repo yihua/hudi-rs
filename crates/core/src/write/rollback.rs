@@ -242,14 +242,9 @@ async fn rollback_pending_instants(
             return Err(CoreError::Unsupported(if kind == PendingKind::DataWrite {
                 format!(
                     "pending rollback {rollback} targets completed instant {target}. Do not let \
-                     Spark or another engine write: it would finish the rollback and delete the \
-                     rows of {target}. If you started this rollback in Spark to remove {target}, \
-                     finish it there. Otherwise stop all writers. If {timeline} has no \
-                     {rollback}.rollback.inflight, no file of {target} is deleted: delete \
-                     {rollback}.rollback.requested, then run the write that failed with this \
-                     error, not {target}, which is complete. If it has one, delete nothing and \
-                     follow \"A pending rollback of a completed write\" in \
-                     docs/python/concurrency.md of the hudi-rs repository"
+                     Spark or another engine write to the table: it would finish the rollback and \
+                     delete the rows of {target}. For the steps, see \"A pending rollback of a \
+                     completed write\" in docs/python/concurrency.md"
                 )
             } else {
                 format!(
@@ -324,11 +319,9 @@ async fn ensure_no_live_heartbeat(
     Err(CoreError::instant_lost(format!(
         "{action} {timestamp} is pending and its heartbeat is live, last stored {} ms ago (it \
          expires after {} ms): another writer is writing to the table. If that writer has \
-         stopped, for example because its process was killed, you need not wait. If you kept \
-         every status of a write begun with start_commit, call recommit(\"{timestamp}\", ...) \
-         before any other write; it deletes the files whose status you leave out. Otherwise call \
-         rollback(\"{timestamp}\") and write again. The rollback deletes that write's files, so do \
-         not call it while the writer may still run",
+         stopped, you need not wait: call recommit(\"{timestamp}\", ...) if you kept its statuses, \
+         otherwise rollback(\"{timestamp}\"), which deletes that write's files, so never while the \
+         writer may still run. See \"Failed writes\" in docs/python/maintenance.md",
         age.as_millis(),
         expiry.as_millis(),
         action = instant.action,
