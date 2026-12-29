@@ -1,0 +1,21 @@
+name: Fixes
+on: [push]
+permissions: {contents: read}
+jobs:
+  fixes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [7324c7088638a410e46e334b12f6b0784a5d3ab2, 466894d37d099c47c55537d902324480a6a2ce37]
+    env: {CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_TEST_DEBUG: '0'}
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: '${{ matrix.ref }}', persist-credentials: false}
+      - run: git log --oneline -1 && sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler
+      - run: cargo fmt --all -- --check
+      - if: always()
+        run: cargo clippy -p hudi-core --all-targets --no-default-features -- -D warnings
+      - if: always()
+        run: cargo test -p hudi-core --no-default-features --lib --tests --no-fail-fast
