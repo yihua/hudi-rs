@@ -1,69 +1,38 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-#
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
-
-# Builds and imports the manylinux wheels with the release workflow's `dist` profile, whose LTO
-# link is where a profile-only break shows. CI's wheel job builds with `--release` to keep its
-# time down, so this runs on release branches, nightly and on demand instead of on every push.
-name: Release wheel check
+name: Check rc source release (throwaway)
 
 on:
   push:
-    branches:
-      - release/**
-  schedule:
-    - cron: '0 9 * * *'
-  workflow_dispatch:
+    branches: [ fp/rc2-src ]
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  manylinux-dist-wheel:
-    name: Build the manylinux wheel with the dist profile
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-    runs-on: ${{ matrix.runner }}
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      V: 0.8.0-rc.2
+      SHA: 7924b15e607a4a363f6ed1c51fe286e8b0a85ce0
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
-      - name: Build wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.target }}
-          command: build
-          args: --profile dist --strip -m python/Cargo.toml --out dist
-          manylinux: '2014'
-          before-script-linux: |
-            source .github/scripts/manylinux-build-deps.sh
-      - name: Import the built wheel
+          ref: 7924b15e607a4a363f6ed1c51fe286e8b0a85ce0
+          fetch-depth: 0
+      - run: sudo apt-get update -q && sudo apt-get install -yq subversion
+      - name: Release script
+        run: ./release/verify_src_release.sh "$V" dev
+      - name: Compare the package with the commit
         run: |
-          ls -l dist/*.whl
-          python -m pip install --upgrade pip
-          python -m pip install dist/*.whl
-          python -c "import hudi; print(hudi.__file__)"
+          set -euo pipefail
+          svn co -q "https://dist.apache.org/repos/dist/dev/hudi/hudi-rs-$V" /tmp/src
+          ls -l /tmp/src
+          cd /tmp/src
+          sha512sum -c "hudi-rs-$V.src.tgz.sha512"
+          gpg --verify --status-fd 1 "hudi-rs-$V.src.tgz.asc" "hudi-rs-$V.src.tgz" 2>/dev/null | grep -E 'GOODSIG|VALIDSIG' | awk '{print $2, $3}'
+          mkdir /tmp/a /tmp/b
+          tar -xzf "hudi-rs-$V.src.tgz" -C /tmp/a
+          git -C "$GITHUB_WORKSPACE" archive "$SHA" | tar -x -C /tmp/b
+          echo "files: package $(find /tmp/a -type f | wc -l), commit $(find /tmp/b -type f | wc -l)"
+          diff -r /tmp/a /tmp/b && echo "CONTENT IDENTICAL TO $SHA"
+          test "$(git -C "$GITHUB_WORKSPACE" ls-remote https://github.com/apache/hudi-rs.git "refs/tags/release-$V" | cut -f1)" = "$SHA" && echo "TAG POINTS TO $SHA"
