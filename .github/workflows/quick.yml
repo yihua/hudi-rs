@@ -1,0 +1,24 @@
+name: Quick
+on: [push]
+permissions: {contents: read}
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler && cargo generate-lockfile
+      - run: cargo test -p hudi-core --lib --no-default-features --no-fail-fast
+      - if: always()
+        run: cat probe/measure.rs >> crates/core/src/write/request_tests.rs && cargo test -p hudi-core --lib --no-default-features measure_round_trips -- --nocapture
+      - if: always()
+        run: git checkout -q crates && cargo clippy -p hudi-core --all-targets --no-default-features -- -D warnings
+  main:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with: {repository: apache/hudi-rs, ref: fb5926919a9c656686f63d39a877d71aabc2042e, path: base}
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler && cd base && cargo generate-lockfile
+      - run: cat probe/measure.rs >> base/crates/core/src/write/request_tests.rs && cd base && cargo test -p hudi-core --lib --no-default-features measure_round_trips -- --nocapture
