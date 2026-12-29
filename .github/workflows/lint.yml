@@ -1,0 +1,15 @@
+name: Lint
+on: [push]
+permissions: {contents: read}
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: {ref: ['8c747144ef53d14982e0b34dfdf9f8b2616e87d3', '751261f3fdbe817ce2d41ada37b7e4af3eee5ae6']}
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: '${{ matrix.ref }}', persist-credentials: false}
+      - run: sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler
+      - run: cargo clippy -q -p hudi-core --all-targets --no-default-features -- -D warnings
