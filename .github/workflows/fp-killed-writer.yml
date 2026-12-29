@@ -30,6 +30,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - name: Compile the C library of the script
+        run: |
+          python3 -c "s=open('fp/check.py').read(); i=s.index('SHIM = r\"\"\"')+11; open('/tmp/s.c','w').write(s[i:s.index('\"\"\"', i)])"
+          gcc -shared -fPIC -O1 -o /tmp/s.so /tmp/s.c -ldl -lpthread
+          LD_PRELOAD=/tmp/s.so "$JAVA_HOME_17_X64/bin/java" -version
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -44,4 +49,8 @@ jobs:
       - name: Check the texts
         run: |
           source .venv/bin/activate
-          python -u fp/check.py
+          uv pip install pyspark==4.1.4
+          export JAVA_HOME="$JAVA_HOME_17_X64" HUDI_BUNDLE="$RUNNER_TEMP/hudi-spark4.1-bundle_2.13-1.2.1.jar"
+          curl -sSfo "$HUDI_BUNDLE" https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark4.1-bundle_2.13/1.2.1/hudi-spark4.1-bundle_2.13-1.2.1.jar
+          echo "90d03303ca994bdae82f91136d8c149e8df26b68  $HUDI_BUNDLE" | sha1sum -c
+          python -u fp/guide.py

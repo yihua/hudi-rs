@@ -58,6 +58,7 @@ SHIM = r"""
 #include <pthread.h>
 #include <regex.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,6 +101,14 @@ int linkat(int c, const char *a, int d, const char *b, int f) {
   REAL(linkat); return hit('P', b) ? -1 : real(c, a, d, b, f); }
 int rename(const char *a, const char *b) { REAL(rename); return hit('P', b) ? -1 : real(a, b); }
 int unlink(const char *a) { REAL(unlink); return hit('U', a) ? -1 : real(a); }
+int remove(const char *a) { REAL(remove); return hit('U', a) ? -1 : real(a); }
+static int opened(const char *a, int flags) { return (flags & O_CREAT) && hit('O', a); }
+#define OPEN(name) int name(const char *a, int flags, ...) { \
+  REAL(name); mode_t m = 0; \
+  if (flags & (O_CREAT | __O_TMPFILE)) { va_list v; va_start(v, flags); m = va_arg(v, mode_t); va_end(v); } \
+  return opened(a, flags) ? -1 : real(a, flags, m); }
+OPEN(open)
+OPEN(open64)
 int unlinkat(int d, const char *a, int f) {
   REAL(unlinkat); return hit('U', a) ? -1 : real(d, a, f); }
 """
@@ -127,6 +136,8 @@ OPS = {
     "overwrite": [("x", "sf", 7), ("y", "nyc", 8)],
     "dpo": [("x", "sf", 7), ("y", "nyc", 8)],
     "update": ("value < 3", {"value": 50}),
+    "delete_keys": ["a", "b"],
+    "delete_records": [("a", "sf", 0), ("b", "nyc", 0)],
 }
 
 
@@ -136,7 +147,7 @@ def after(rows, op):
         return sorted(rows + data)
     if op == "upsert":
         return upserted(rows, data)
-    if op == "delete":
+    if op.startswith("delete"):
         return sorted(r for r in rows if r[0] not in ("a", "b"))
     if op == "overwrite":
         return sorted(data)
@@ -169,6 +180,10 @@ def run_op(table, op, again=False):
         return table.upsert(tab(data))
     if op == "delete":
         return table.delete(data)
+    if op == "delete_keys":
+        return table.delete_keys(data)
+    if op == "delete_records":
+        return table.delete_records(tab(data))
     if op == "overwrite":
         return table.overwrite(tab(data))
     if op == "update":
