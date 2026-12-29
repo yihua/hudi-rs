@@ -1,0 +1,14 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  mut:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          t() { cargo test -p hudi-core --no-default-features --features arrow/chrono-tz --lib -- $2 > l.txt 2>&1 || true; grep -E "^test .*FAILED|^test result|^error" l.txt | sed "s/^/[$1] /"; }
+          t asis ""
+          for m in java none; do git checkout -q crates; python3 mut.py $m; t $m "previous_instant minus_one incremental changelog cdc fourteen_digit"; done
