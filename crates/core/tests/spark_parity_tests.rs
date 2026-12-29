@@ -1903,3 +1903,54 @@ async fn parity_n2_spark_savepoint_rs_honours() {
     assert_eq!(rs_read(path).await, expected);
     assert_eq!(spark_read(&env, path), expected);
 }
+
+// Probe: a handle opened before Spark drops the record index keeps writing.
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_p_open_handle_after_spark_drops_the_record_index() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    let keys = |range: std::ops::Range<usize>, ts: i64| -> Vec<Row> {
+        range
+            .map(|i| row(&format!("k{i:03}"), Some("sf"), ts, ts * 1000 + i as i64))
+            .collect()
+    };
+    for (table_type, type_name) in [
+        (TableTypeValue::CopyOnWrite, "cow"),
+        (TableTypeValue::MergeOnRead, "mor"),
+    ] {
+        // Keys of the first and the second upsert after the Spark write.
+        for (first, second) in [(0..100, 100..200), (0..1, 1..2)] {
+            for reopen in [false, true] {
+                let label = format!("PROBE {type_name} first={first:?} reopen={reopen}");
+                let dir = tempdir().unwrap();
+                let path = dir.path();
+                let mut table = rs_create(path, table_type.clone(), true).await;
+                table.append([batch(&keys(0..200, 1))]).await.unwrap();
+                spark_write(&env, path, "upsert", type_name, true, &keys(0..1, 2));
+                let index_dir = path.join(".hoodie/metadata/record_index");
+                println!("{label}: index dir after spark: {}", index_dir.exists());
+                for (n, range) in [first.clone(), second.clone()].into_iter().enumerate() {
+                    if reopen {
+                        table = Table::new(path.to_str().unwrap()).await.unwrap();
+                    }
+                    let result = table.upsert([batch(&keys(range, 3 + n as i64))]).await;
+                    let shards = std::fs::read_dir(&index_dir)
+                        .map(|d| d.count())
+                        .unwrap_or(0);
+                    println!(
+                        "{label}: upsert {n}: {:?}, files in index dir {shards}",
+                        result.map(|_| "ok")
+                    );
+                }
+                let rs = rs_read(path).await;
+                let mut ids: Vec<&String> = rs.iter().map(|r| &r.0).collect();
+                ids.dedup();
+                println!("{label}: rs rows {} distinct keys {}", rs.len(), ids.len());
+                println!("{label}: spark rows {}", spark_read(&env, path).len());
+            }
+        }
+    }
+}
