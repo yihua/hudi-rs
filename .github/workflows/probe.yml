@@ -1,0 +1,25 @@
+name: Probe
+on: [push]
+permissions: {contents: read, actions: read}
+env: {GH_TOKEN: '${{ github.token }}'}
+jobs:
+  lost:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.10'}
+      - run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y protobuf-compiler libclang-dev >/dev/null; pip -q install maturin; cd $RUNNER_TEMP
+          gh run download 52450572431 -R apache/hudi-rs -n python-artifact-ubuntu-22.04-arm-3.10 -D wmain
+          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          (cd $GITHUB_WORKSPACE && maturin build -q --features datafusion -m python/Cargo.toml -o $RUNNER_TEMP/wpr) || { echo "P9 build failed"; exit 1; }
+          sha256sum wpr/*.whl $(find wmain -name '*.whl') | sed 's/^/P9 wheel /'
+          for v in main pr; do python -m venv v$v && v$v/bin/pip -q install pyarrow $(find w$v -name '*.whl' | head -1); done
+          python -m venv sp && sp/bin/pip -q install pyspark==3.5.5 setuptools
+          curl -sfLo rel.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/1.2.1/hudi-spark3.5-bundle_2.12-1.2.1.jar
+          X=$GITHUB_WORKSPACE/crates/core/tests/zz/lost.py; export JAVA_HOME=${JAVA_HOME_17_ARM64:-$JAVA_HOME_17_X64} PYSPARK_PYTHON=$PWD/sp/bin/python PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $PWD/rel.jar pyspark-shell"
+          mkdir -p out/work; vmain/bin/python $X $PWD/out rs-write; sp/bin/python $X $PWD/out spark-write 2>e.txt || { echo "P9 spark write failed"; tail -30 e.txt | cut -c1-300; exit 1; }
+          for v in main pr; do v$v/bin/python $X $PWD/out $v; done
+          sp/bin/python $X $PWD/out spark-read 2>e2.txt || { echo "P9 spark read failed"; tail -30 e2.txt | cut -c1-300; exit 1; }
