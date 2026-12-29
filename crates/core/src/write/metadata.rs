@@ -2895,7 +2895,7 @@ pub fn epoch_millis_to_instant_in(millis: i64, timezone: &str) -> String {
     use crate::config::table::TimelineTimezoneValue;
     use chrono::{Local, TimeZone, Utc};
     use std::str::FromStr;
-    const FORMAT: &str = "%Y%m%d%H%M%S%3f";
+    const FORMAT: &str = crate::timeline::instant::INSTANT_FORMAT;
     let formatted = match TimelineTimezoneValue::from_str(timezone) {
         Ok(TimelineTimezoneValue::Local) => Local
             .timestamp_millis_opt(millis)

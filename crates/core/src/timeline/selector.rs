@@ -756,8 +756,14 @@ mod tests {
     ) -> TimelineSelector {
         TimelineSelector {
             timezone: "UTC".to_string(),
-            start_timestamp: start_datetime.map(|dt| dt.format("%Y%m%d%H%M%S%3f").to_string()),
-            end_timestamp: end_datetime.map(|dt| dt.format("%Y%m%d%H%M%S%3f").to_string()),
+            start_timestamp: start_datetime.map(|dt| {
+                dt.format(crate::timeline::instant::INSTANT_FORMAT)
+                    .to_string()
+            }),
+            end_timestamp: end_datetime.map(|dt| {
+                dt.format(crate::timeline::instant::INSTANT_FORMAT)
+                    .to_string()
+            }),
             start_datetime,
             end_datetime,
             range_on_completion_time: false,

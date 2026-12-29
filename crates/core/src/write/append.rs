@@ -791,7 +791,7 @@ pub(crate) async fn generate_instant_time(timezone: &str) -> String {
         let now = Utc::now();
         tokio::time::sleep(std::time::Duration::from_millis(MAX_EXPECTED_CLOCK_SKEW_MS)).await;
         let candidate_millis = now.timestamp_millis();
-        let format = "%Y%m%d%H%M%S%3f";
+        let format = crate::timeline::instant::INSTANT_FORMAT;
         let minted = if local {
             now.with_timezone(&chrono::Local).format(format).to_string()
         } else {

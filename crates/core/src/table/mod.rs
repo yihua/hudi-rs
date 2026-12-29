@@ -228,7 +228,7 @@ impl Clone for Table {
     }
 }
 
-/// One tick below `instant_time`, as an instant string of the same shape.
+/// One tick below `instant_time`, as a millisecond instant string.
 ///
 /// Turns an exclusive start bound into one that admits `instant_time` itself.
 ///
@@ -241,27 +241,16 @@ impl Clone for Table {
 /// died with "Invalid epoch millis". The bound is read back by several
 /// consumers and at least one of them parses it, so it has to be both.
 ///
+/// A 14-digit second-precision instant returns the 17-digit millisecond before
+/// it, the form `previous_instant` produces.
+///
 /// A value that is not a date — the epoch-millis timestamps a metadata table
 /// uses, the bootstrap sentinels — has no fields to borrow across and keeps the
 /// integer decrement. Zero and unparseable values are returned unchanged, which
 /// keeps the bound no narrower than it was.
 fn instant_time_minus_one(instant_time: &str) -> String {
-    // Round-tripping is what tells a date-formatted instant from an epoch-millis
-    // one: both parse, only the former renders back to itself.
-    const FORMATS: [&str; 2] = ["%Y%m%d%H%M%S%3f", "%Y%m%d%H%M%S"];
-    if let Ok(dt) = crate::timeline::instant::Instant::parse_datetime(instant_time, "UTC") {
-        for format in FORMATS {
-            if dt.format(format).to_string() == instant_time
-                && let Some(stepped) = dt.checked_sub_signed(chrono::TimeDelta::milliseconds(1))
-            {
-                let rendered = stepped.format(format).to_string();
-                // A step that changes the string's width would change how it
-                // sorts; leave those to the integer path.
-                if rendered.len() == instant_time.len() {
-                    return rendered;
-                }
-            }
-        }
+    if let Ok(previous) = crate::timeline::instant::previous_instant(instant_time) {
+        return previous;
     }
     match instant_time.parse::<u64>() {
         Ok(0) | Err(_) => instant_time.to_string(),
@@ -6852,6 +6841,113 @@ mod tests {
             .expect("the start bound must parse as an instant");
     }
 
+    /// An incremental read over a second-precision (14-digit) timeline still
+    /// admits its first commit: the start bound is stepped to the 17-digit
+    /// millisecond before the earliest admitted instant.
+    #[tokio::test]
+    async fn test_incremental_read_over_fourteen_digit_instants_returns_the_first_commit() {
+        use hudi_test::SampleTable;
+
+        let path = SampleTable::V6SimplekeygenNonhivestyleOverwritetable.path_to_cow_fresh();
+        // Shorten the fixture's 17-digit timeline instants, and the commit
+        // times its data records carry, to 14 digits.
+        let hoodie = std::path::Path::new(&path).join(".hoodie");
+        for entry in std::fs::read_dir(&hoodie).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if name.len() >= 17 && name.as_bytes()[..17].iter().all(u8::is_ascii_digit) {
+                let shortened = format!("{}{}", &name[..14], &name[17..]);
+                std::fs::rename(entry.path(), hoodie.join(shortened)).unwrap();
+            }
+        }
+        fn shorten_commit_times(dir: &std::path::Path) {
+            use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    shorten_commit_times(&path);
+                } else if path.extension().is_some_and(|ext| ext == "parquet") {
+                    // The base file name ends with the instant it was written at.
+                    let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+                    let path = if stem.len() >= 17
+                        && stem.as_bytes()[stem.len() - 17..]
+                            .iter()
+                            .all(u8::is_ascii_digit)
+                    {
+                        let shortened = format!("{}.parquet", &stem[..stem.len() - 3]);
+                        let target = path.with_file_name(shortened);
+                        std::fs::rename(&path, &target).unwrap();
+                        target
+                    } else {
+                        path
+                    };
+                    let builder = ParquetRecordBatchReaderBuilder::try_new(
+                        std::fs::File::open(&path).unwrap(),
+                    )
+                    .unwrap();
+                    let schema = builder.schema().clone();
+                    let batches: Vec<arrow_array::RecordBatch> = builder
+                        .build()
+                        .unwrap()
+                        .collect::<std::result::Result<_, _>>()
+                        .unwrap();
+                    let mut writer = parquet::arrow::ArrowWriter::try_new(
+                        std::fs::File::create(&path).unwrap(),
+                        schema.clone(),
+                        None,
+                    )
+                    .unwrap();
+                    for batch in batches {
+                        let mut columns = batch.columns().to_vec();
+                        let index = schema.index_of("_hoodie_commit_time").unwrap();
+                        let times = columns[index]
+                            .as_any()
+                            .downcast_ref::<arrow_array::StringArray>()
+                            .unwrap();
+                        let shortened: arrow_array::StringArray = times
+                            .iter()
+                            .map(|time| time.map(|t| t[..t.len().min(14)].to_string()))
+                            .collect();
+                        columns[index] = std::sync::Arc::new(shortened);
+                        let shortened_batch =
+                            arrow_array::RecordBatch::try_new(batch.schema(), columns).unwrap();
+                        writer.write(&shortened_batch).unwrap();
+                    }
+                    writer.close().unwrap();
+                }
+            }
+        }
+        shorten_commit_times(std::path::Path::new(&path));
+
+        let table = Table::new(&path).await.unwrap();
+        let commits: Vec<String> = table
+            .timeline
+            .completed_commits
+            .iter()
+            .map(|instant| instant.requested_time.clone())
+            .collect();
+        assert_eq!(commits.len(), 3);
+        assert!(
+            commits.iter().all(|instant| instant.len() == 14),
+            "{commits:?}"
+        );
+
+        let records = table
+            .read(
+                &ReadOptions::new()
+                    .with_query_type(QueryType::Incremental)
+                    .with_start_timestamp("19700101000000")
+                    .with_end_timestamp(&commits[0]),
+            )
+            .await
+            .unwrap();
+        let rows: usize = records.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(
+            rows, 3,
+            "the first commit's 3 records must be in the window"
+        );
+    }
+
     /// Resolution carries the window's end as given, which its re-expressed end
     /// timestamp is not; options it did not produce are refused.
     #[tokio::test]
@@ -6889,8 +6985,8 @@ mod tests {
             ("20250101000000000", "20241231235959999"),
             // no borrow at all — unchanged behaviour
             ("20250713010501000", "20250713010500999"),
-            // second-precision instants borrow the same way
-            ("20250713010500", "20250713010459"),
+            // second-precision instants widen to the millisecond form
+            ("20250713010500", "20250713010459999"),
         ] {
             let got = instant_time_minus_one(input);
             assert_eq!(got, want, "decrementing {input}");
