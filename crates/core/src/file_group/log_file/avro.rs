@@ -181,19 +181,10 @@ impl AvroBlockDecoder {
     /// The Arrow schema decoded records will carry.
     ///
     /// Taken from the decoder rather than converted from the Avro JSON, to preserve the decoder's physical
-    /// types and metadata. Dictionaries are unpacked to match what
+    /// types and metadata. Types are normalized to match what
     /// [`flush`](Self::flush) emits.
     pub fn schema(&self) -> SchemaRef {
-        let schema = self.decoder.schema();
-        if !schema
-            .fields()
-            .iter()
-            .any(|f| has_dictionary(f.data_type()))
-        {
-            return schema;
-        }
-        let fields: Vec<Field> = schema.fields().iter().map(|f| unpacked_field(f)).collect();
-        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+        Arc::new(normalized_schema(&self.decoder.schema()))
     }
 
     /// Project each decoded batch to `schema` instead of resolving during the
@@ -252,137 +243,68 @@ impl AvroBlockDecoder {
         let batch = self.decoder.flush().map_err(|e| {
             CoreError::LogBlockError(format!("Failed to flush decoded records: {e}"))
         })?;
-        let batch = batch
-            .map(normalize_utc_timestamps)
-            .transpose()?
-            .map(unpack_dictionaries)
-            .transpose()?;
         match (batch, self.rewrite_to.as_ref()) {
             (Some(batch), Some(target)) => {
                 crate::schema::batch_evolution::project_batch_to_schema(&batch, target).map(Some)
             }
-            (batch, _) => Ok(batch),
+            (batch, _) => batch.map(normalize_types).transpose(),
         }
     }
 }
 
-/// Spell a UTC timestamp's zone the way the parquet reader does.
-///
-/// `arrow-avro` writes the zone of an Avro `timestamp-*` as the offset
-/// `+00:00`; parquet writes `UTC`. They denote the same zone, but Arrow
-/// compares timezones as strings, so a log batch and the base batch it merges
-/// with would be judged to have different types and refuse to concatenate.
-///
-/// Only the field's type label changes — the values are already UTC instants,
-/// so this rebinds metadata rather than converting anything.
-///
-/// Top-level fields only. A timestamp nested in a struct, list or map keeps
-/// arrow-avro's spelling; no fixture in the corpus has one, so recursing here
-/// would be untested code standing in for a case nothing can currently
-/// exercise. Not yet implemented, deliberately.
-fn normalize_utc_timestamps(batch: RecordBatch) -> Result<RecordBatch> {
-    fn is_utc_alias(tz: &str) -> bool {
-        matches!(tz, "+00:00" | "+0000" | "00:00" | "Z" | "z")
-    }
-
-    let needs_fix = batch
-        .schema()
-        .fields()
-        .iter()
-        .any(|f| matches!(f.data_type(), DataType::Timestamp(_, Some(tz)) if is_utc_alias(tz)));
-    if !needs_fix {
+/// Name UTC zones `UTC` and unpack enum dictionaries, at any depth outside a union, as the
+/// table schema does. Arrow compares zones as strings, so `+00:00` would not merge.
+fn normalize_types(batch: RecordBatch) -> Result<RecordBatch> {
+    let schema = normalized_schema(batch.schema_ref());
+    if &schema == batch.schema_ref().as_ref() {
         return Ok(batch);
     }
-
-    let mut fields: Vec<Field> = Vec::with_capacity(batch.num_columns());
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
-    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-        match field.data_type() {
-            DataType::Timestamp(unit, Some(tz)) if is_utc_alias(tz) => {
-                // Relabeled, not converted: same instants, different spelling
-                // of the same zone.
-                let relabeled = cast(column, &DataType::Timestamp(*unit, Some("UTC".into())))
-                    .map_err(CoreError::ArrowError)?;
-                fields.push(
-                    Field::new(
-                        field.name(),
-                        relabeled.data_type().clone(),
-                        field.is_nullable(),
-                    )
-                    .with_metadata(field.metadata().clone()),
-                );
-                columns.push(relabeled);
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| {
+            if column.data_type() == field.data_type() {
+                Ok(column.clone())
+            } else {
+                cast(column, field.data_type())
             }
-            _ => {
-                fields.push(field.as_ref().clone());
-                columns.push(column.clone());
-            }
-        }
-    }
-    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(CoreError::ArrowError)
+        })
+        .collect::<std::result::Result<Vec<ArrayRef>, _>>()
+        .map_err(CoreError::ArrowError)?;
+    RecordBatch::try_new(Arc::new(schema), columns).map_err(CoreError::ArrowError)
 }
 
-/// Unpack every dictionary column, at any depth, to its value type.
-///
-/// `arrow-avro` decodes an Avro `enum` as `Dictionary(Int32, Utf8)`, while the
-/// table schema (`avro_to_arrow::schema`) and a parquet base file both hold the
-/// same column as `Utf8`. The merge reconciles log rows to the table schema,
-/// which refuses a dictionary leaf, so the log batch is unpacked here.
-fn unpack_dictionaries(batch: RecordBatch) -> Result<RecordBatch> {
-    let schema = batch.schema();
-    if !schema
+fn normalized_schema(schema: &Schema) -> Schema {
+    let fields: Vec<Field> = schema
         .fields()
         .iter()
-        .any(|f| has_dictionary(f.data_type()))
-    {
-        return Ok(batch);
-    }
+        .map(|f| normalized_field(f))
+        .collect();
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
 
-    let mut fields: Vec<Field> = Vec::with_capacity(batch.num_columns());
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
-    for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        if has_dictionary(field.data_type()) {
-            let target = unpacked_field(field);
-            columns.push(cast(column, target.data_type()).map_err(CoreError::ArrowError)?);
-            fields.push(target);
-        } else {
-            fields.push(field.as_ref().clone());
-            columns.push(column.clone());
+fn normalized_field(field: &Field) -> Field {
+    field
+        .clone()
+        .with_data_type(normalized_type(field.data_type()))
+}
+
+fn normalized_type(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::Timestamp(unit, Some(tz))
+            if matches!(tz.as_ref(), "+00:00" | "+0000" | "00:00" | "Z" | "z") =>
+        {
+            DataType::Timestamp(*unit, Some("UTC".into()))
         }
-    }
-    RecordBatch::try_new(
-        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
-        columns,
-    )
-    .map_err(CoreError::ArrowError)
-}
-
-fn has_dictionary(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Dictionary(_, _) => true,
-        DataType::Struct(fields) => fields.iter().any(|f| has_dictionary(f.data_type())),
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::Map(f, _) => has_dictionary(f.data_type()),
-        _ => false,
-    }
-}
-
-fn unpacked_field(field: &Field) -> Field {
-    field.clone().with_data_type(unpacked(field.data_type()))
-}
-
-fn unpacked(data_type: &DataType) -> DataType {
-    match data_type {
-        DataType::Dictionary(_, value_type) => unpacked(value_type),
+        DataType::Dictionary(_, value_type) => normalized_type(value_type),
         DataType::Struct(fields) => {
-            DataType::Struct(fields.iter().map(|f| unpacked_field(f)).collect())
+            DataType::Struct(fields.iter().map(|f| normalized_field(f)).collect())
         }
-        DataType::List(f) => DataType::List(Arc::new(unpacked_field(f))),
-        DataType::LargeList(f) => DataType::LargeList(Arc::new(unpacked_field(f))),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(Arc::new(unpacked_field(f)), *n),
-        DataType::Map(f, sorted) => DataType::Map(Arc::new(unpacked_field(f)), *sorted),
+        DataType::List(f) => DataType::List(Arc::new(normalized_field(f))),
+        DataType::LargeList(f) => DataType::LargeList(Arc::new(normalized_field(f))),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(Arc::new(normalized_field(f)), *n),
+        DataType::Map(f, sorted) => DataType::Map(Arc::new(normalized_field(f)), *sorted),
         other => other.clone(),
     }
 }
@@ -625,6 +547,71 @@ mod tests {
         assert_eq!((a.value(0), a.value(1)), ("A", "B"));
         let m = batch.column(4).as_map();
         assert_eq!(m.values().as_string::<i32>().value(0), "B");
+    }
+
+    /// A nested UTC timestamp leaves the decoder with the zone `UTC`, as in the table
+    /// schema, and a null struct stays null.
+    #[test]
+    fn test_nested_utc_timestamp_zone_is_utc() {
+        use apache_avro::types::Value;
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{TimestampMicrosecondType, TimestampMillisecondType};
+
+        let schema = r#"{"type":"record","name":"r","fields":[
+            {"name":"t","type":{"type":"long","logicalType":"timestamp-micros"}},
+            {"name":"s","type":["null",{"type":"record","name":"s","fields":[
+                {"name":"k","type":["null",{"type":"long","logicalType":"timestamp-millis"}]}]}]},
+            {"name":"a","type":{"type":"array","items":{"type":"record","name":"e","fields":[
+                {"name":"x","type":{"type":"long","logicalType":"timestamp-micros"}}]}}},
+            {"name":"m","type":{"type":"map","values":{"type":"long","logicalType":"timestamp-micros"}}}]}"#;
+        let avro_schema = apache_avro::Schema::parse_str(schema).unwrap();
+        let micros = Value::TimestampMicros;
+        let record = |s: Value| {
+            let element = |t| Value::Record(vec![("x".into(), micros(t))]);
+            Value::Record(vec![
+                ("t".into(), micros(1)),
+                ("s".into(), s),
+                ("a".into(), Value::Array(vec![element(3), element(4)])),
+                (
+                    "m".into(),
+                    Value::Map([("x".to_string(), micros(5))].into()),
+                ),
+            ])
+        };
+        let millis = Value::Union(1, Box::new(Value::TimestampMillis(2)));
+        let set = Value::Union(1, Box::new(Value::Record(vec![("k".into(), millis)])));
+        let null = Value::Union(0, Box::new(Value::Null));
+
+        let mut decoder =
+            AvroBlockDecoder::try_new_with_reader(schema, Some(schema), 1024).unwrap();
+        for record in [record(set), record(null)] {
+            let body = apache_avro::to_avro_datum(&avro_schema, record).unwrap();
+            decoder.decode(&body).unwrap();
+        }
+        let declared = decoder.schema();
+        let batch = decoder.flush().unwrap().expect("a batch");
+        assert_eq!(declared.fields(), batch.schema().fields());
+
+        let t = batch.column(0).as_primitive::<TimestampMicrosecondType>();
+        assert_eq!((t.timezone(), t.value(0)), (Some("UTC"), 1));
+        let s = batch.column(1).as_struct();
+        assert_eq!((s.is_null(0), s.is_null(1)), (false, true));
+        let k = s.column(0);
+        let k = k.as_primitive::<TimestampMillisecondType>();
+        assert_eq!((k.timezone(), k.value(0)), (Some("UTC"), 2));
+        let a = batch.column(2).as_list::<i32>().value(0);
+        let a = a
+            .as_struct()
+            .column(0)
+            .as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(
+            (a.timezone(), a.values().as_ref()),
+            (Some("UTC"), &[3, 4][..])
+        );
+        let m = batch.column(3).as_map().values();
+        let m = m.as_primitive::<TimestampMicrosecondType>();
+        assert_eq!((m.timezone(), m.value(0)), (Some("UTC"), 5));
     }
 
     /// Without a reader schema the block reads at the schema it was written
