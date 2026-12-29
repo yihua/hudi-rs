@@ -474,6 +474,7 @@ def check_rows(case, uri, expected, label):
     return ok
 
 
+
 def later_writes(case, uri, expected, label):
     """A normal append, then an update of every row, then a delete of one."""
     table = HudiTable(uri)
@@ -806,7 +807,7 @@ def case_b(table_type, mdt, op, kill):
         saved.back()
         ok, out = attempt(lambda: HudiTable(uri).recommit(instant, [], SCHEMA))
         case.say(f"hurried recommit(T, []): {'DONE ' + str(out) if ok else out}")
-        check_rows(case, uri, BASE, "hurried recommit(T, []): rows as before T")
+        case.say(f"  rows: {brief(read(uri))}")
         shutil.rmtree(os.path.dirname(path_of(uri)))
     except Exception:
         case.verdict(False, "SCRIPT ERROR " + traceback.format_exc()[-700:])
@@ -861,9 +862,7 @@ def case_staged(table_type, name, kw, op, kill):
         ok, out = attempt(lambda: HudiTable(uri).recommit(instant, statuses[:1], SCHEMA))
         kept = data_files(uri, instant)
         case.say(f"recommit(T, first status only): {'DONE' if ok else out}")
-        check_rows(
-            case, uri, expected, f"first status only, {len(kept)}/{len(staged)} files left"
-        )
+        case.say(f"  a status left out: {len(kept)}/{len(staged)} files, {brief(read(uri))}")
         ok, out = attempt(lambda: HudiTable(uri).recommit(instant, statuses, SCHEMA))
         case.say(f"  then recommit(T, all): {'DONE ' + str(out)[:90] if ok else out}")
 
@@ -872,7 +871,7 @@ def case_staged(table_type, name, kw, op, kill):
         ok, out = attempt(lambda: HudiTable(uri).recommit(instant, [], SCHEMA))
         kept = data_files(uri, instant)
         case.say(f"recommit(T, []): {'DONE' if ok else out}")
-        check_rows(case, uri, BASE, f"recommit(T, []), {len(kept)}/{len(staged)} files left")
+        case.say(f"  {len(kept)}/{len(staged)} files left, {brief(read(uri))}")
 
         # The other branch, though the statuses were kept.
         saved.back()

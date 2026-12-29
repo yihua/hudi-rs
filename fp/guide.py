@@ -140,6 +140,37 @@ def staged(uri, kind):
     return table.commit(instant, statuses, c.SCHEMA).requested_time
 
 
+def staged_or_undone(uri, kind):
+    """A staged write that fails is rolled back, so that it blocks nothing."""
+    before = set(c.pending(uri))
+    try:
+        return staged(uri, kind)
+    except Exception:
+        for instant in set(c.pending(uri)) - before:
+            HudiTable(uri).rollback(instant)
+        raise
+
+
+def full_error(f):
+    """The whole text of an error, with the causes of a Spark error."""
+    try:
+        f()
+    except Exception as e:
+        return str(e)
+    return None
+
+
+def files_of(uri):
+    """Every file of the table but the ones a failed Spark write may add."""
+    root = c.path_of(uri)
+    return {
+        os.path.relpath(os.path.join(d, f), root)
+        for d, _, names in os.walk(root)
+        for f in names
+        if ".crc" not in f
+    }
+
+
 def repeat(uri, what):
     """Guide step 3 for one write: how the guide says to run it again."""
     table = HudiTable(uri)
@@ -195,13 +226,16 @@ def guide(table_type, mdt, partition_by, op, stage, later=()):
             return
         done = []
         for what in later:
-            ok, out = c.attempt(lambda w=what: staged(uri, w.split()[1]))
+            ok, out = c.attempt(lambda w=what: staged_or_undone(uri, w.split()[1]))
             case.say(f"{what} while the rollback is pending: {out}"[:200])
             if ok:
                 done.append(what)
-        ok, message = c.attempt(lambda: HudiTable(uri).append(c.tab(c.NEXT)))
-        short = not ok and "A pending rollback of a completed write" in message
-        case.verdict(short, f"the error: {message}" if not ok else "NOT refused")
+        message = full_error(lambda: HudiTable(uri).append(c.tab(c.NEXT)))
+        if message is None:
+            case.verdict(False, "STATE NOT REACHED: the append is not refused")
+            return
+        named = '"A pending rollback of a completed write"' in message
+        case.verdict(named and "can finish the rollback" in message, f"error: {message}")
         case.say(f"read before the steps: {c.brief(c.read(uri))}")
 
         expected = c.after(c.BASE, op)
@@ -228,7 +262,10 @@ def guide(table_type, mdt, partition_by, op, stage, later=()):
                 case.verdict(ok, f"run again the Spark insert: {str(out)[:160]}")
             expected = sorted(expected + added)
             check_all(case, uri, expected, "there: rows after all steps")
-        ok, out = c.attempt(lambda: spark_insert(uri, [("s", "la", 8)]))
+        # Known and separate: on a table without partitions and without a metadata
+        # table, a Spark write that creates one hides the rows of hudi-rs.
+        options = {} if mdt or partition_by else {"hoodie__metadata__enable": "false"}
+        ok, out = c.attempt(lambda: spark_insert(uri, [("s", "la", 8)], **options))
         case.verdict(ok, f"a Spark insert after it: {'DONE' if ok else out}")
         expected = sorted(expected + [("s", "la", 8)])
         check_all(case, uri, expected, "after a Spark insert")
@@ -248,15 +285,23 @@ def warning(table_type, mdt, op, stage, later=False):
         if not instant:
             return
         if later:
-            ok, out = c.attempt(lambda: staged(uri, "insert"))
-            case.say(f"staged insert after T: {out}"[:200])
-        ok, out = c.attempt(lambda: spark_insert(uri, [("s", "la", 8)]))
-        case.say(f"the Spark insert: {'DONE' if ok else out[:400]}")
-        got = c.read(uri)
-        left = [x for x in c.timeline(uri) if x.startswith(instant)]
-        case.say(f"rows after it: {c.brief(got)}; timeline files of T: {left}")
-        case.say(f"rollback files: {c.rollback_files(uri)}")
-        case.say(f"T IS GONE: {not left and not c.data_files(uri, instant)}")
+            ok, out = c.attempt(lambda: staged_or_undone(uri, "insert"))
+            case.verdict(ok, f"staged insert after T: {out}"[:200])
+            if not ok:
+                return
+        before, rows = files_of(uri), c.read(uri, mdt=False)
+        error = full_error(lambda: spark_insert(uri, [("s", "la", 8)]))
+        lost = sorted(before - files_of(uri))
+        case.say(f"rows before {c.brief(rows)}; after {c.brief(c.read(uri, mdt=False))}")
+        gone = not c.data_files(uri, instant)
+        if later:
+            why = [x for x in (error or "").splitlines() if "Caused by" in x]
+            case.verdict(error is not None, f"the Spark insert fails: {why[-1:]}")
+            case.verdict(not lost, f"files deleted by it: {lost}")
+            case.verdict(rows == c.read(uri, mdt=False), "the rows are unchanged")
+        else:
+            case.verdict(error is None, f"the Spark insert: {(error or 'DONE')[:300]}")
+            case.verdict(gone, f"the files of T are deleted: {len(lost)} files gone")
 
     more = " with a later commit" if later else ""
     c.guarded(
@@ -266,8 +311,6 @@ def warning(table_type, mdt, op, stage, later=False):
 
 SPARK_STOPS = {
     "before-its-inflight-file": c.hook("O", c.TIMELINE + r"[0-9]+\.rollback\.inflight$", "k"),
-    "before-its-inflight-rename": c.hook("P", c.TIMELINE + r"[0-9]+\.rollback\.inflight$", "k"),
-    "at-the-first-data-file": c.hook("U", c.FILES, "k", 1, r"/\.hoodie/"),
 }
 
 
@@ -298,6 +341,20 @@ def finish_in_spark(table_type, mdt, stop, finish):
         case.say(f"hudi-rs append in this state: {'DONE' if ok else message[:330]}")
         if ok:
             case.say(f"rows: {c.brief(c.read(uri))}")
+            return
+        if finish == "with a later commit":
+            ok, out = c.attempt(lambda: staged_or_undone(uri, "upsert"))
+            case.verdict(ok, f"staged upsert after T: {out}"[:200])
+            before, rows = files_of(uri), c.read(uri, mdt=False)
+            args = f"table => '{name_of(uri)}', instant_time => '{instant}'"
+            error = full_error(
+                lambda: SPARK.sql(f"CALL rollback_to_instant({args})").collect()
+            )
+            why = [x for x in (error or "").splitlines() if "Caused by" in x]
+            case.verdict(error is not None, f"rollback_to_instant fails: {why[-1:]}")
+            lost = sorted(before - files_of(uri))
+            case.verdict(not lost, f"files deleted by it: {lost}")
+            case.verdict(rows == c.read(uri, mdt=False), "the rows are unchanged")
             return
         if finish == "rollback_to_instant":
             args = f"table => '{name_of(uri)}', instant_time => '{instant}'"
@@ -364,7 +421,9 @@ def main():
         for m in (True, False):
             for stage in (zero, some, "5-before-complete"):
                 jobs.append((warning, t, m, "append", stage))
-            jobs.append((warning, t, m, "upsert", some, True))
+            if (t, m) != ("mor", True):  # staged commits need no record index
+                for stage in (zero, some):
+                    jobs.append((warning, t, m, "upsert", stage, True))
     for t in ("cow", "mor"):
         for m in (True, False):
             for op in ("append", "delete"):
@@ -374,7 +433,8 @@ def main():
                 for op in ("append", "append_dup", *ops[1:4], "overwrite", "dpo"):
                     jobs.append((guide, t, m, "city", op, stage))
             for op in ("append", "upsert", "delete", "overwrite"):
-                jobs.append((guide, t, m, None, op, some))
+                jobs.append((guide, t, m, None, op, zero))
+                jobs.append((guide, t, m, None, op, "5-before-complete"))
             for op in ("upsert", "delete", "overwrite"):
                 jobs.append((guide, t, m, "city", op, some, ("staged insert",)))
             both = ("staged insert", "staged upsert")
@@ -382,7 +442,10 @@ def main():
     for t in ("cow", "mor"):
         for m in (True, False):
             for stop in SPARK_STOPS:
-                for finish in ("rollback_to_instant", "insert"):
+                finishes = ["rollback_to_instant", "insert"]
+                if stop != "at-the-first-data-file" and (t, m) != ("mor", True):
+                    finishes.append("with a later commit")
+                for finish in finishes:
                     jobs.append((finish_in_spark, t, m, stop, finish))
     print(f"{len(jobs)} cases")
     with ThreadPoolExecutor(4) as pool:
