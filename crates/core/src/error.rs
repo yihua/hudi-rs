@@ -153,7 +153,8 @@ pub enum CoreError {
 }
 
 /// Why a [`CoreError::WriteConflict`] stopped a write, which tells the caller
-/// whether the instant it started is still its own.
+/// whether the instant it started is still its own. A message can name another
+/// call for the instant of a writer that stopped, such as `recommit`.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteConflictReason {
@@ -165,8 +166,7 @@ pub enum WriteConflictReason {
     /// not see, as the table takes one writer at a time. A commit of an
     /// instant that is not inflight, as one never started or already
     /// committed, has this reason too. The caller does not recommit the
-    /// instant, unless the message names `recommit` for a staged write whose
-    /// writer stopped: it finishes a pending rollback with `rollback`, and writes
+    /// instant: it finishes a pending rollback with `rollback`, and writes
     /// again under a new instant. An instant the caller completed itself,
     /// whose completion request landed but reported a failure, is done, and
     /// `recommit` returns it.
