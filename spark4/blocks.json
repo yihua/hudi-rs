@@ -1,0 +1,20 @@
+{
+ "open-table-cleaned-files": [
+  [
+   "sql",
+   "set hoodie.metadata.enable = false;\ncreate table open_table (id string, v int) using hudi tblproperties (primaryKey = 'id') location '/tmp/open_table';\ninsert into open_table values ('a', 1), ('b', 1);\n"
+  ],
+  [
+   "python",
+   "from hudi import HudiTable\n\ntable = HudiTable(\"/tmp/open_table\")\n"
+  ],
+  [
+   "sql",
+   "set hoodie.clean.policy = KEEP_LATEST_FILE_VERSIONS;\nset hoodie.clean.fileversions.retained = 1;\nupdate open_table set v = 2;\nupdate open_table set v = 3;\n"
+  ],
+  [
+   "python",
+   "print(sum(batch.num_rows for batch in table.read()))\nprint(sum(batch.num_rows for batch in HudiTable(\"/tmp/open_table\").read()))\n"
+  ]
+ ]
+}
