@@ -1,0 +1,32 @@
+{
+ "C2-timestamp-units": [
+  [
+   "python",
+   "from datetime import datetime, timezone\nimport pyarrow as pa\nfrom hudi import HudiTable\n\npath = \"/tmp/timestamp_units\"\nold = pa.array([datetime(2024, 1, 1, 12, tzinfo=timezone.utc)], pa.timestamp(\"ms\", \"UTC\"))\nHudiTable.create(path, record_key=\"id\", table_name=\"units\", metadata_table_enabled=False)\nHudiTable(path).append(pa.table({\"id\": [\"old\"], \"at\": old}))\n"
+  ],
+  [
+   "python",
+   "row = spark.sql(\"select 'new' as id, timestamp'2026-01-01 12:00:00' as at\")\noptions = {\n    \"hoodie.table.name\": \"units\",\n    \"hoodie.datasource.write.recordkey.field\": \"id\",\n    \"hoodie.datasource.write.operation\": \"insert\",\n    \"hoodie.metadata.enable\": \"false\",\n    \"hoodie.parquet.small.file.limit\": \"0\",\n}\nrow.write.format(\"hudi\").options(**options).mode(\"append\").save(\"/tmp/timestamp_units\")\n"
+  ],
+  [
+   "python",
+   "from hudi import HudiReadOptions, HudiTable\n\noptions = HudiReadOptions(filters=[(\"at\", \">=\", \"2024-01-01T00:00:00Z\")])\nprint(sorted(row[\"id\"] for batch in HudiTable(\"/tmp/timestamp_units\").read(options) for row in batch.to_pylist()))\n"
+  ]
+ ],
+ "C3-boolean-delete-marker": [
+  [
+   "python",
+   "import pyarrow as pa\nfrom hudi import HudiTable\n\n\ndef rows(id, deleted):\n    return pa.table({\"id\": [id], \"deleted\": [deleted]})\n\n\npath = \"/tmp/boolean_marker\"\noptions = {\"hoodie.payload.delete.field\": \"deleted\", \"hoodie.payload.delete.marker\": \"true\"}\nHudiTable.create(path, record_key=\"id\", table_type=\"mor\", hudi_options=options)\nHudiTable(path).append(rows(\"a\", False))\nHudiTable(path).upsert(rows(\"a\", True))\nprint([(row[\"id\"], row[\"deleted\"]) for batch in HudiTable(path).read() for row in batch.to_pylist()])\n"
+  ]
+ ],
+ "C5-encoded-partition-path": [
+  [
+   "python",
+   "options = {\n    \"hoodie.table.name\": \"encoded\",\n    \"hoodie.datasource.write.recordkey.field\": \"id\",\n    \"hoodie.datasource.write.partitionpath.field\": \"ts\",\n    \"hoodie.datasource.write.partitionpath.urlencode\": \"true\",\n    \"hoodie.datasource.write.keygenerator.class\": \"org.apache.hudi.keygen.TimestampBasedKeyGenerator\",\n    \"hoodie.keygen.timebased.timestamp.type\": \"EPOCHMILLISECONDS\",\n    \"hoodie.keygen.timebased.output.dateformat\": \"yyyy/MM/dd\",\n    \"hoodie.keygen.timebased.timezone\": \"UTC\",\n}\nrow = spark.sql(\"select 'a' as id, 1798243200000L as ts\")\nrow.write.format(\"hudi\").options(**options).mode(\"overwrite\").save(\"/tmp/encoded\")\n"
+  ],
+  [
+   "python",
+   "from hudi import HudiReadOptions, HudiTable\n\ntable = HudiTable(\"/tmp/encoded\")\nstored = [row[\"_hoodie_partition_path\"] for batch in table.read() for row in batch.to_pylist()][0]\noptions = HudiReadOptions(filters=[(\"_hoodie_partition_path\", \"=\", stored)])\nprint(stored, sum(batch.num_rows for batch in table.read(options)))\n"
+  ]
+ ]
+}
