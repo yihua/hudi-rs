@@ -330,6 +330,10 @@ pub(crate) fn coerce_stat_value(
         (V::Double(v), DataType::Float64) => V::Double(v),
         (V::String(v), DataType::Utf8 | DataType::LargeUtf8) => V::String(v),
         (V::Bytes(v), DataType::Binary | DataType::LargeBinary) => V::Bytes(v),
+        (V::String(v), DataType::Binary | DataType::LargeBinary) => V::Bytes(v.into_bytes()),
+        (V::Bytes(v), DataType::Utf8 | DataType::LargeUtf8) => {
+            V::String(String::from_utf8(v).ok()?)
+        }
         (V::TimeMicros(v) | V::Long(v), DataType::Time64(TimeUnit::Microsecond)) => {
             V::TimeMicros(v)
         }
@@ -349,6 +353,32 @@ pub(crate) fn coerce_stat_value(
         ),
         _ => return None,
     })
+}
+
+/// [`coerce_stat_value`] for both bounds of a range. Numbers order differently
+/// as text, so their range becomes one that holds the text of every number.
+pub(crate) fn coerce_stat_range(
+    min: Option<ColumnStatValue>,
+    max: Option<ColumnStatValue>,
+    data_type: &DataType,
+) -> Option<(Option<ColumnStatValue>, Option<ColumnStatValue>)> {
+    use ColumnStatValue as V;
+    let is_number = |bound: &Option<V>| {
+        matches!(
+            bound,
+            Some(V::Int(_) | V::Long(_) | V::Float(_) | V::Double(_))
+        )
+    };
+    if matches!(data_type, DataType::Utf8 | DataType::LargeUtf8)
+        && (is_number(&min) || is_number(&max))
+    {
+        return Some((Some(V::String("-".into())), Some(V::String("NaN".into()))));
+    }
+    let coerce = |bound: Option<V>| match bound {
+        Some(value) => coerce_stat_value(value, data_type).map(Some),
+        None => Some(None),
+    };
+    Some((coerce(min)?, coerce(max)?))
 }
 
 /// Java `HoodieMetadataConfig.COLUMN_STATS_INDEX_MAX_COLUMNS` default: only the
@@ -1000,6 +1030,17 @@ mod tests {
                 Some(V::String("s".into())),
             ),
             (V::Bytes(vec![1]), DataType::Binary, Some(V::Bytes(vec![1]))),
+            (
+                V::String("s".into()),
+                DataType::Binary,
+                Some(V::Bytes(b"s".to_vec())),
+            ),
+            (
+                V::Bytes(b"s".to_vec()),
+                DataType::Utf8,
+                Some(V::String("s".into())),
+            ),
+            (V::Bytes(vec![0xff]), DataType::Utf8, None),
             // A V1 decimal(30,15) value rescales to the column's scale.
             (
                 V::Decimal {
@@ -1035,6 +1076,50 @@ mod tests {
                 "{value:?} as {data_type:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_coerce_stat_range_of_numbers_to_text_holds_every_number() {
+        use crate::metadata::table::encode::ColumnStatValue as V;
+        for (min, max) in [
+            (V::Int(5), V::Int(100)),
+            (V::Long(-3), V::Long(7)),
+            (V::Float(-1.5), V::Float(2.0)),
+            (V::Double(f64::NEG_INFINITY), V::Double(f64::INFINITY)),
+        ] {
+            for data_type in [DataType::Utf8, DataType::LargeUtf8] {
+                let Some((Some(V::String(min)), Some(V::String(max)))) =
+                    coerce_stat_range(Some(min.clone()), Some(max.clone()), &data_type)
+                else {
+                    panic!("{min:?} to {max:?} as {data_type:?}");
+                };
+                for text in [
+                    "-9223372036854775808",
+                    "-1.0E-10",
+                    "0",
+                    "10",
+                    "9",
+                    "9.9E307",
+                    "-Infinity",
+                    "Infinity",
+                    "NaN",
+                ] {
+                    assert!(min.as_str() <= text && text <= max.as_str(), "{text}");
+                }
+            }
+        }
+        assert_eq!(
+            coerce_stat_range(None, None, &DataType::Utf8),
+            Some((None, None))
+        );
+        assert_eq!(
+            coerce_stat_range(Some(V::Int(1)), Some(V::Int(2)), &DataType::Int64),
+            Some((Some(V::Long(1)), Some(V::Long(2))))
+        );
+        assert_eq!(
+            coerce_stat_range(Some(V::Int(1)), Some(V::Int(2)), &DataType::Boolean),
+            None
+        );
     }
 
     #[test]

@@ -29,11 +29,11 @@ use crate::hfile::{CompressionCodec, HFileBuilder, HFileReader};
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::table::column_stats::{
     COLUMN_STATS_COLUMN_LIST_KEY, COLUMN_STATS_MAX_COLUMNS_KEY, ColumnRangeStats,
-    MAX_COLUMNS_TO_INDEX, aggregate_partition_stats, coerce_stat_value, column_stats_for_file,
+    MAX_COLUMNS_TO_INDEX, aggregate_partition_stats, coerce_stat_range, column_stats_for_file,
     columns_to_index,
 };
 use crate::metadata::table::encode::{
-    ColumnStatValue, ColumnStatsMetadata, FilesMetadataEntry, RecordIndexEntry, StatsIndexVersion,
+    ColumnStatsMetadata, FilesMetadataEntry, RecordIndexEntry, StatsIndexVersion,
     decode_column_stats_entry, encode_all_partitions, encode_column_stats, encode_files_record,
     encode_partition_stats, encode_record_index_location, files_metadata_avro_schema_json,
     hoodie_metadata_schema_json, record_index_metadata_avro_schema_json,
@@ -1879,29 +1879,27 @@ async fn compute_partition_stats_records(
 
     // Survivors decoded from the MDT and this commit's footer ranges merge in
     // the column's own type (Java FileFormatUtils.getColumnRangeInPartition).
-    let coerce =
-        |value: Option<ColumnStatValue>, column: &str| -> Result<Option<ColumnStatValue>> {
-            let Some(value) = value else {
-                return Ok(None);
-            };
-            let Ok(field) = schema.field_with_name(column) else {
-                return Ok(Some(value));
-            };
-            coerce_stat_value(value.clone(), field.data_type())
-                .map(Some)
-                .ok_or_else(|| {
-                    crate::error::CoreError::MetadataTable(format!(
-                        "column_stats value {value:?} of column '{column}' does not convert to {}",
-                        field.data_type()
-                    ))
-                })
-        };
     let mut out = Vec::new();
     for (partition, by_file) in ranges {
         let mut file_ranges: Vec<Vec<ColumnRangeStats>> = by_file.into_values().collect();
         for range in file_ranges.iter_mut().flatten() {
-            range.min_value = coerce(range.min_value.take(), &range.column_name)?;
-            range.max_value = coerce(range.max_value.take(), &range.column_name)?;
+            let Ok(field) = schema.field_with_name(&range.column_name) else {
+                continue;
+            };
+            (range.min_value, range.max_value) = coerce_stat_range(
+                range.min_value.clone(),
+                range.max_value.clone(),
+                field.data_type(),
+            )
+            .ok_or_else(|| {
+                crate::error::CoreError::MetadataTable(format!(
+                    "column_stats range {:?} to {:?} of column '{}' does not convert to {}",
+                    range.min_value,
+                    range.max_value,
+                    range.column_name,
+                    field.data_type()
+                ))
+            })?;
         }
         for payload in aggregate_partition_stats(&partition, &file_ranges, tight)? {
             let key = partition_stats_index_key(&partition, &payload.column_name);
@@ -2913,6 +2911,7 @@ pub fn epoch_millis_to_instant_in(millis: i64, timezone: &str) -> String {
 mod tests {
     use super::*;
     use crate::hfile::HFileWriter;
+    use crate::metadata::table::encode::ColumnStatValue;
     use crate::metadata::table::encode::encode_record_index_entry;
 
     /// A metadata HFile is cut into blocks of about Java's log block size, and

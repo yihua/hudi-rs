@@ -405,9 +405,13 @@ strategy id. Written partitions:
   in `.hoodie/.index_defs/index.json`, which Spark requires before it uses
   the stats for data skipping.
 - **partition_stats** — per partition × column, recomputed tight-bound on
-  each write. The recompute fails the write when a surviving stat cannot be
-  converted to the column's current type, rather than writing a tight bound
-  it cannot compute.
+  each write. Bounds of surviving files are converted to the column's current
+  type. Numbers order differently as text, so after a change from a number to
+  a string their range becomes `"-"` to `"NaN"`, which holds the text of every
+  number, and prunes less until those files are rewritten. The range is not
+  left out, because Spark on Hudi 1.2.1 skips a partition that has no stats for
+  a filtered column when another partition has some. The recompute fails the
+  write when a stat has no conversion.
 - **record_index** — record key → file group location, 10 shards. A write
   adds one log block per shard it touches, holding an HFile of 1 MiB data
   blocks (Java's default `hoodie.hfile.block.size`) that are compressed in

@@ -3301,6 +3301,142 @@ mod index {
         cell(tight, row) == "true"
     }
 
+    /// Rows whose `value` column can have another type than [`schema`]'s.
+    fn typed_batch(city: &str, rows: &[&str], value: ArrayRef) -> RecordBatch {
+        let ids = Arc::new(StringArray::from(rows.to_vec())) as ArrayRef;
+        RecordBatch::try_from_iter([
+            ("_hoodie_record_key", ids.clone()),
+            ("id", ids),
+            ("city", Arc::new(StringArray::from(vec![city; rows.len()]))),
+            ("value", value),
+        ])
+        .unwrap()
+    }
+
+    fn typed_schema(data_type: DataType) -> SchemaRef {
+        let mut fields: Vec<Field> = schema().fields().iter().map(|f| (**f).clone()).collect();
+        let value = fields.iter_mut().find(|f| f.name() == "value").unwrap();
+        *value = Field::new("value", data_type, true);
+        Arc::new(Schema::new(fields))
+    }
+
+    async fn commit_typed(
+        table: &mut Table,
+        city: &str,
+        file_id: &str,
+        rows: &[&str],
+        value: ArrayRef,
+    ) {
+        let data_schema = typed_schema(value.data_type().clone());
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let mut handle = CreateHandle::builder(table.base_url().as_str())
+            .with_resolved_options(table.hudi_options())
+            .with_data_schema(data_schema.clone())
+            .with_instant_time(&instant)
+            .with_partition_path(partition(city))
+            .with_file_id(file_id)
+            .with_write_token("0-1-0")
+            .with_task_partition_id(0)
+            .build()
+            .unwrap();
+        handle.create_marker().await.unwrap();
+        handle.write(&typed_batch(city, rows, value)).await.unwrap();
+        let status = handle.close().await.unwrap();
+        table
+            .commit(
+                &instant,
+                vec![status],
+                &data_schema,
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// `minValue|maxValue|...|isDeleted` of `value` in the partition stats of `sf`.
+    async fn partition_value_stats(table: &Table) -> String {
+        stats_records(table, "partition_stats")
+            .await
+            .into_iter()
+            .find(|(partition, column, _)| partition == "city=sf" && column == "value")
+            .unwrap()
+            .2
+    }
+
+    /// Every type change a commit accepts keeps the partition's stats covering
+    /// the files of the old type, whether the partition or another one first
+    /// gets the new type.
+    #[tokio::test]
+    async fn test_index_partition_stats_after_a_column_type_change() {
+        let cases: [(ArrayRef, ArrayRef, [&str; 2]); 4] = [
+            (
+                Arc::new(Int64Array::from(vec![5, 100])),
+                Arc::new(StringArray::from(vec!["7"])),
+                ["value: -}", "value: NaN}"],
+            ),
+            (
+                Arc::new(arrow_array::Float64Array::from(vec![-1.5, 100.0])),
+                Arc::new(StringArray::from(vec!["zoo"])),
+                ["value: -}", "value: zoo}"],
+            ),
+            (
+                Arc::new(StringArray::from(vec!["b", "d"])),
+                Arc::new(arrow_array::BinaryArray::from(vec![b"c".as_slice()])),
+                ["value: 62}", "value: 64}"],
+            ),
+            (
+                Arc::new(arrow_array::BinaryArray::from(vec![
+                    b"b".as_slice(),
+                    b"d".as_slice(),
+                ])),
+                Arc::new(StringArray::from(vec!["c"])),
+                ["value: b}", "value: d}"],
+            ),
+        ];
+        for (old, new, [min, max]) in cases {
+            for elsewhere_first in [false, true] {
+                let ctx = format!(
+                    "{:?} to {:?}, elsewhere first: {elsewhere_first}",
+                    old.data_type(),
+                    new.data_type()
+                );
+                let dir = tempfile::tempdir().unwrap();
+                let uri = dir.path().to_str().unwrap();
+                let mut table = index_table(dir.path()).await;
+                commit_typed(&mut table, "sf", "group-0", &["a", "b"], old.clone()).await;
+                if elsewhere_first {
+                    commit_typed(&mut table, "ny", "group-1", &["n"], new.clone()).await;
+                }
+                commit_typed(&mut table, "sf", "group-2", &["c"], new.clone()).await;
+                let stats = partition_value_stats(&table).await;
+                let bounds: Vec<&str> = stats.split('|').collect();
+                assert!(
+                    bounds[0].contains(min) && bounds[1].contains(max),
+                    "{ctx}: {stats}"
+                );
+                assert_eq!(bounds[2..], ["3", "0", "false"], "{ctx}");
+
+                table
+                    .append([typed_batch("sf", &["d"], new.clone())
+                        .project(&[1, 2, 3])
+                        .unwrap()])
+                    .await
+                    .unwrap();
+                let read = Table::new(uri)
+                    .await
+                    .unwrap()
+                    .read(&ReadOptions::new())
+                    .await
+                    .unwrap();
+                let rows: usize = read.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(rows, 4 + usize::from(elsewhere_first), "{ctx}");
+            }
+        }
+    }
+
     /// Partition stats stay tight bounds when the only pending instants are
     /// requested after the commit's, or do not write index records, such as
     /// an earlier pending clean.
