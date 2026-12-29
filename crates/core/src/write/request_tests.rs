@@ -484,6 +484,45 @@ async fn test_copy_on_write_delete_requests() {
     assert_eq!(serial_round_trips(&requests), 15, "{report}");
 }
 
+/// The requests that address the partition metadata file at the table root.
+fn root_partition_metadata_requests(requests: &[Request]) -> Vec<&'static str> {
+    requests
+        .iter()
+        .filter(|request| {
+            request.path.ends_with("/.hoodie_partition_metadata")
+                && !request.path.contains("/.hoodie/")
+        })
+        .map(kind)
+        .collect()
+}
+
+#[tokio::test]
+async fn test_only_the_first_commit_checks_the_root_partition_metadata() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let ctx = format!("{table_type:?}");
+        let recording = record_all_storage_requests(DELAY);
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        let so_far = || root_partition_metadata_requests(&recording.log.all_requests());
+        assert!(so_far().is_empty(), "{ctx}: {:?}", so_far());
+        table.append([batch(&ids(0..100), 1)]).await.unwrap();
+        assert_eq!(so_far(), ["HEAD", "PUT"], "{ctx}");
+        table.append([batch(&ids(100..110), 1)]).await.unwrap();
+        table.upsert([batch(&ids(90..115), 2)]).await.unwrap();
+        delete(&mut table).await;
+        let mut reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        reopened.append([batch(&ids(200..210), 3)]).await.unwrap();
+        assert_eq!(so_far(), ["HEAD", "PUT"], "{ctx}");
+    }
+}
+
 /// A delete of no keys returns before it touches storage: it neither rolls
 /// back failed writes nor requests an instant.
 async fn assert_empty_delete_makes_no_requests(table_type: TableTypeValue) {
