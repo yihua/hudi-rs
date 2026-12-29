@@ -1,0 +1,41 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  timing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy: {fail-fast: false, matrix: {features: ["", "--no-default-features"]}}
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y protobuf-compiler clang libclang-dev >/dev/null; sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target SPILL=$RUNNER_TEMP/spill; mkdir -p $SPILL; free -g | sed -n 2p
+          for x in main:0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a pr:62a0d8cf83c405d209cd0d48003383ec1ce122fb; do
+            export BUILD=${x%%:*}; W=$RUNNER_TEMP/$BUILD; git worktree add -q --detach $W ${x##*:}; cd $W
+            python3 -I $GITHUB_WORKSPACE/crates/core/tests/zz/inject.py $GITHUB_WORKSPACE/crates/core/tests/zz/cases.txt
+            cargo clean -q --release -p hudi-core 2>/dev/null || true
+            cargo test --release -p hudi-core ${{ matrix.features }} --lib --no-run > $RUNNER_TEMP/b.txt 2>&1 || { grep -E -A8 "^error" $RUNNER_TEMP/b.txt | head -40; exit 1; }
+            for c in a b c d e f; do
+              cargo test --release -p hudi-core ${{ matrix.features }} --lib -- --nocapture --test-threads=1 zz_$c > $RUNNER_TEMP/r.txt 2>&1 || echo "P8 $BUILD | case $c exited with an error"
+              grep -E "P8|panicked" $RUNNER_TEMP/r.txt | cut -c1-600; rm -rf $SPILL/*
+            done
+            cd $GITHUB_WORKSPACE
+          done
+  merged:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y protobuf-compiler clang libclang-dev >/dev/null; sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target; run() { n=$1; shift; "$@" > $RUNNER_TEMP/o.txt 2>&1 && c=0 || c=$?; echo "P9 $n | exit $c | $(grep -E '^test result' $RUNNER_TEMP/o.txt | awk '{p+=$4;f+=$6;i+=$8} END{print p" passed "f" failed "i" ignored"}')"; [ $c = 0 ] || grep -E "^test .*FAILED|^error|panicked" $RUNNER_TEMP/o.txt | sort -u | head -12 | cut -c1-300 | sed 's/^/P9    /'; }
+          git checkout -q 62a0d8cf83c405d209cd0d48003383ec1ce122fb
+          run "fmt" cargo fmt --all -- --check
+          run "clippy hudi-core no default features" cargo clippy -p hudi-core --lib --no-default-features -- -D warnings
+          run "clippy hudi-core all targets" cargo clippy -p hudi-core --all-targets -- -D warnings
+          run "hudi-core lib no default features" cargo test -p hudi-core --lib --no-default-features --no-fail-fast
+          run "hudi-core all targets" cargo test -p hudi-core --no-fail-fast
