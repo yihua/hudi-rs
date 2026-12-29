@@ -1,0 +1,20 @@
+use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::prelude::SessionContext;
+use hudi_datafusion::HudiDataSource;
+use std::sync::Arc;
+#[tokio::test]
+async fn zz_df() {
+    let base = std::env::var("TABLES").unwrap();
+    let mut names: Vec<_> = std::fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    for n in names {
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(HudiDataSource::new(&format!("{base}/{n}")).await.unwrap())).unwrap();
+        let mut out = vec![];
+        for q in ["select id, d from t order by id", "select count(*) from t where d is null", "select count(*) from t where d is not null", "select sum(d) from t"] {
+            let r = match ctx.sql(q).await { Ok(f) => f.collect().await, Err(e) => Err(e) };
+            out.push(match r { Ok(b) => { let p = pretty_format_batches(&b).unwrap().to_string(); p.lines().skip(3).filter(|l| l.starts_with('|')).map(|l| l.split_whitespace().collect::<String>()).collect::<Vec<_>>().join(" ") } Err(e) => format!("ERROR {}", e.to_string().chars().take(130).collect::<String>()) });
+        }
+        println!("P25 {n} | rows {} | is null {} | is not null {} | sum {}", out[0], out[1], out[2], out[3]);
+    }
+}
