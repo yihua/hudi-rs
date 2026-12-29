@@ -1,0 +1,16 @@
+name: Probe
+on: [push]
+permissions: {contents: read, actions: read}
+jobs:
+  steps:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.10'}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          set +e; cd $RUNNER_TEMP; gh run download 52526230325 -R apache/hudi-rs -n python-artifact-ubuntu-22.04-arm-3.10 -D w
+          python -m venv m && m/bin/pip -q install pyarrow $(find w -name "*.whl" | head -1); python -m venv r && r/bin/pip -q install pyarrow hudi==0.7.0
+          for v in m r; do echo "P49 == $v"; $v/bin/python $GITHUB_WORKSPACE/probe/steps.py 2>&1 | tail -4 | sed 's/^/P49 /'; done
