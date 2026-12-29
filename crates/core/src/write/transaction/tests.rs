@@ -7268,7 +7268,7 @@ async fn test_commit_schema_changed_after_first_check_refused() {
 
 /// A writer that does not see the heartbeat of a running write rolls that write
 /// back, and stops after it has completed: every later write refuses the
-/// rollback it leaves. The error says which files to delete. A rollback without
+/// rollback it leaves, and its error names the guide section. A rollback without
 /// an inflight file has deleted nothing. After one with it, the rows are written
 /// again. Either way no row is lost or stored twice.
 #[tokio::test]
@@ -7316,15 +7316,12 @@ async fn test_a_pending_rollback_of_a_completed_write_says_how_to_keep_its_rows(
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .filter(|name| name.contains(".rollback."))
             .collect();
-        let rollback = pending[0].split('.').next().unwrap();
         assert_eq!(pending.len(), 1 + usize::from(reached_inflight), "{ctx}");
         assert!(
             matches!(&error, CoreError::Unsupported(message)
             if message.contains(&format!("delete the rows of {completed}"))
                 && message.contains("Do not let Spark")
-                && message.contains(&format!("has no {rollback}.rollback.inflight"))
-                && message.contains(&format!("delete {rollback}.rollback.requested"))
-                && message.contains(&format!("not {completed}, which is complete"))),
+                && message.contains("A pending rollback of a completed write")),
             "{ctx}: {error}"
         );
         let written = expected(&[("a", 1), ("b", 2)]);
@@ -7373,11 +7370,7 @@ async fn test_a_live_heartbeat_of_a_stopped_staged_write_names_recommit() {
         ];
         for error in refusals {
             let advice = format!("call recommit(\"{instant}\", ...)");
-            let parts = [
-                "every status",
-                advice.as_str(),
-                "whose status you leave out",
-            ];
+            let parts = [advice.as_str(), "Failed writes"];
             assert!(
                 is_conflict(&error, WriteConflictReason::InstantLost, &parts),
                 "metadata table: {metadata}: {error}"

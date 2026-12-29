@@ -2203,7 +2203,7 @@ async fn test_single_writer_heartbeat_age_decides_rollback() {
             let error = result.unwrap_err();
             assert!(
                 matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message }
-                    if message.contains(&format!("call rollback(\"{pending}\") and write"))),
+                    if message.contains(&format!("otherwise rollback(\"{pending}\")"))),
                 "{options:?} {age:?}: {error}"
             );
             assert!(still_pending, "{options:?} {age:?}");
