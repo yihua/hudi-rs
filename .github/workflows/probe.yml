@@ -1,0 +1,30 @@
+name: Probe
+on: [push]
+permissions: {contents: read, actions: read}
+jobs:
+  enc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.10'}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y protobuf-compiler libclang-dev >/dev/null
+          pip -q install maturin
+          cp -r $GITHUB_WORKSPACE $RUNNER_TEMP/main && cd $RUNNER_TEMP
+          curl -sfL https://raw.githubusercontent.com/apache/hudi-rs/0f33e1eda/crates/core/src/table/partition.rs -o main/crates/core/src/table/partition.rs
+          diff -q main/crates/core/src/table/partition.rs $GITHUB_WORKSPACE/crates/core/src/table/partition.rs || echo "P5 build main differs from the PR in partition.rs only"
+          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          (cd $GITHUB_WORKSPACE && maturin build -q --features datafusion -m python/Cargo.toml -o $RUNNER_TEMP/wpr)
+          (cd main && touch crates/core/src/table/partition.rs && cargo clean -q -p hudi-core && maturin build -q --features datafusion -m python/Cargo.toml -o $RUNNER_TEMP/wmain)
+          sha256sum wpr/*.whl wmain/*.whl | sed 's/^/P5 wheel /'
+          for v in main pr; do python -m venv $RUNNER_TEMP/v$v && v$v/bin/pip -q install pyarrow "$(find w$v -name '*.whl' | head -1)[datafusion]"; done
+          python -m venv sp && sp/bin/pip -q install pyspark==3.5.5 setuptools
+          curl -sfLo rel.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/1.2.1/hudi-spark3.5-bundle_2.12-1.2.1.jar
+      - run: |
+          cd $RUNNER_TEMP && mkdir out; X=$GITHUB_WORKSPACE/crates/core/tests/zz/enc.py
+          export JAVA_HOME=$JAVA_HOME_17_X64 PYSPARK_PYTHON=$PWD/sp/bin/python PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $PWD/rel.jar pyspark-shell"
+          sp/bin/python $X $PWD/out spark 2>e1.txt || { echo "P5 spark failed"; tail -30 e1.txt | cut -c1-300; exit 1; }
+          for v in main pr; do v$v/bin/python $X $PWD/out $v; done
