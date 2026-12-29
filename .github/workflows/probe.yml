@@ -1,0 +1,16 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  datafusion:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          set +e
+          curl -sfLo $RUNNER_TEMP/p.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip && unzip -q $RUNNER_TEMP/p.zip -d $RUNNER_TEMP/protoc
+          export PROTOC=$RUNNER_TEMP/protoc/bin/protoc
+          cargo test -p hudi-datafusion --no-fail-fast 2>&1 | grep -E "^test result|FAILED|^error|panicked|^  *-->"
+          cargo test -p hudi-test 2>&1 | grep -E "^test result|FAILED|^error|panicked"
