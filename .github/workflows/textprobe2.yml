@@ -1,0 +1,31 @@
+name: Text probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_TEST_DEBUG: '0'}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: main, repo: apache/hudi-rs, ref: 0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a}
+          - {name: fix, repo: yihua/hudi-rs, ref: a37b2846232a148b3e8d4db80da22ad951b00b05}
+    steps:
+      - uses: actions/checkout@v7
+        with: {path: probe, persist-credentials: false}
+      - uses: actions/checkout@v7
+        with: {repository: '${{ matrix.repo }}', ref: '${{ matrix.ref }}', path: code, persist-credentials: false}
+      - run: sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler
+      - run: |
+          cp probe/textprobe2/text_probe_tests.rs code/crates/core/tests/; cd code; T="cargo test -p hudi-core --no-default-features --test text_probe_tests -- --nocapture"
+          $T > a.txt 2>&1 || { grep -E "^error" -A12 a.txt | head -60; tail -20 a.txt; }; grep -E "TEXT|^ " a.txt | grep -v "Compiling\|Running\|Finished\|Download" | cut -c1-600 | sed "s/^/${{ matrix.name }} | /"
+          if [ "${{ matrix.name }}" = fix ]; then python3 - <<'PY'
+          p="crates/core/src/file_group/log_file/avro.rs"; s=open(p).read()
+          a="        let batch = batch.map(normalize_types).transpose()?;\n"; assert s.count(a)==1; s=s.replace(a,"")
+          b="            (batch, _) => Ok(batch),\n"; assert s.count(b)==1; s=s.replace(b,"            (batch, _) => batch.map(normalize_types).transpose(),\n"); open(p,"w").write(s)
+          PY
+          git diff --stat | cat; $T > c.txt 2>&1 || tail -20 c.txt; grep -E "TEXT|^ " c.txt | grep -v "Compiling\|Running\|Finished" | cut -c1-400 | sed "s/^/fix, convert first | /"; git checkout -q crates/core/src; fi
+          sed -i 's/^arrow-array = { version = "59.2.0" }/arrow-array = { version = "59.2.0", features = ["chrono-tz"] }/' Cargo.toml; git diff --stat | cat
+          $T > b.txt 2>&1 || tail -20 b.txt; grep -E "TEXT|^ " b.txt | grep -v "Compiling\|Running\|Finished\|Download" | cut -c1-600 | sed "s/^/${{ matrix.name }} + time zone feature | /"
