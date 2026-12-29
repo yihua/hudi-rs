@@ -1,0 +1,25 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, py: '3.13', arch: x86_64}
+          - {os: ubuntu-22.04-arm, py: '3.10', arch: aarch_64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with: {version: '0.7.19', python-version: '${{ matrix.py }}'}
+      - run: |
+          curl -sfLo $RUNNER_TEMP/p.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-${{ matrix.arch }}.zip && unzip -q $RUNNER_TEMP/p.zip -d $RUNNER_TEMP/protoc
+          echo "PROTOC=$RUNNER_TEMP/protoc/bin/protoc" >> $GITHUB_ENV
+      - run: |
+          make setup-venv && source .venv/bin/activate && make develop > $RUNNER_TEMP/b.txt 2>&1 || { tail -40 $RUNNER_TEMP/b.txt; exit 1; }
+      - run: |
+          source .venv/bin/activate; set -o pipefail; pytest -q python 2>&1 | tail -40
