@@ -122,7 +122,8 @@ create_exception!(
      ``\"instant_lost\"``: another writer started, completed or rolled back the instant,\n\
      may roll it back, or is writing to the table, or a pending rollback targets it, so\n\
      do not recommit it: finish a pending rollback with ``rollback`` and write again\n\
-     under a new instant.\n\
+     under a new instant. The exception is a staged write whose writer stopped, for which\n\
+     the message names ``recommit``.\n\
      ``\"conflicting_write\"``: the instant is still the caller's, but another\n\
      writer's commit changed a file group it writes or the table's schema, so roll it\n\
      back and write again against the table's current state, or give up."

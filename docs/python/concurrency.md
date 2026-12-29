@@ -38,23 +38,34 @@ Run the writes of one table from one process, one after another.
 
 A write can fail with `pending rollback <R> targets completed instant <T>`. This happens when another
 writer took a running write for a failed one and rolled it back, but stopped after that write had
-completed. Until it is cleared, `append`, `upsert`, `delete` and `overwrite` fail. **Do not clear it
-with a Spark write:** Spark finishes the rollback and deletes the rows of `<T>`, although that write
-reported success.
+completed. Until it is cleared, `append`, `upsert`, `update`, `delete` and `overwrite` fail. **Do not
+clear it with a Spark write:** Spark finishes the rollback and deletes the rows of `<T>`, although that
+write reported success.
 
-If you started the rollback of `<T>` yourself, in Spark, finish it there. Otherwise stop all writers
-and look in `.hoodie/timeline` for `<R>.rollback.inflight`. A rollback stores that file before it
-deletes anything.
+If you started the rollback of `<T>` in Spark, to remove `<T>`, finish it there. Otherwise stop all
+writers, staged commits and compactions too, and look in `.hoodie/timeline` for
+`<R>.rollback.inflight`. A rollback stores that file before it deletes anything.
 
-- **It is not there:** no file of `<T>` is deleted. Delete `<R>.rollback.requested`, and write on.
-- **It is there:** files of `<T>` may be deleted. A read does not always show this: on a table without
-  a metadata table it returns the rows that are left, and for an updated key the old value.
-  1. Delete `<R>.rollback.requested` and `<R>.rollback.inflight`.
-  2. If the table has a metadata table, read the whole table. If the read fails with a missing file,
-     [rebuild the metadata table](#rebuild-the-metadata-table).
-  3. Run the write `<T>` again. `get_history()` shows its operation. Write its rows with `upsert`,
-     also if it was an `append`, so that rows that are still there are not stored twice. Repeat a
-     delete or an overwrite as it was.
+**It is not there:** no file of `<T>` is deleted. Delete `<R>.rollback.requested`, then run the write
+that failed with the error. Do not run `<T>` again: it is complete.
+
+**It is there:** files of `<T>` may be deleted. A read does not always show this: it can succeed with
+rows of `<T>` missing, or with the old value of an updated key. Do all of these steps before any other
+write:
+
+1. Delete `<R>.rollback.requested` and `<R>.rollback.inflight`, both. With only one of them deleted,
+   later writes succeed or the error gives the wrong advice, and the loss stays hidden.
+2. If the table has a metadata table, [rebuild it](#rebuild-the-metadata-table), also when a read
+   succeeds. The rollback may have changed only a part of it, and a repeated delete can then do
+   nothing without an error.
+3. Run the write `<T>` again. `get_history()` shows its operation.
+   - Repeat an upsert, update, delete or overwrite as it was.
+   - Write the rows of an `append` with `upsert`, so that rows that are still there are not stored
+     twice. If it appended keys that were already in the table, an upsert would change those rows too:
+     append only the rows that are missing.
+4. If other writes completed after `<T>`, step 3 may have put older values back over theirs. Run the
+   upserts, updates and deletes among them again, in their order.
+5. Read the table and check the rows of `<T>`.
 
 ### Rebuild the metadata table
 

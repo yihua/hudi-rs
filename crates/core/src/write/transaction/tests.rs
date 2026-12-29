@@ -7323,7 +7323,8 @@ async fn test_a_pending_rollback_of_a_completed_write_says_how_to_keep_its_rows(
             if message.contains(&format!("delete the rows of {completed}"))
                 && message.contains("Do not let Spark")
                 && message.contains(&format!("has no {rollback}.rollback.inflight"))
-                && message.contains(&format!("delete {rollback}.rollback.requested"))),
+                && message.contains(&format!("delete {rollback}.rollback.requested"))
+                && message.contains(&format!("not {completed}, which is complete"))),
             "{ctx}: {error}"
         );
         let written = expected(&[("a", 1), ("b", 2)]);
@@ -7372,8 +7373,13 @@ async fn test_a_live_heartbeat_of_a_stopped_staged_write_names_recommit() {
         ];
         for error in refusals {
             let advice = format!("call recommit(\"{instant}\", ...)");
+            let parts = [
+                "every status",
+                advice.as_str(),
+                "whose status you leave out",
+            ];
             assert!(
-                is_conflict(&error, WriteConflictReason::InstantLost, &[&advice]),
+                is_conflict(&error, WriteConflictReason::InstantLost, &parts),
                 "metadata table: {metadata}: {error}"
             );
         }

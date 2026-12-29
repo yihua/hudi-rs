@@ -113,7 +113,8 @@ class HudiWriteConflictError(HudiCoreError):
     ``"instant_lost"``: another writer started, completed or rolled back the instant,
     may roll it back, or is writing to the table, or a pending rollback targets it, so
     do not recommit it: finish a pending rollback with ``rollback`` and write again
-    under a new instant.
+    under a new instant. The exception is a staged write whose writer stopped, for which
+    the message names ``recommit``.
     ``"conflicting_write"``: the instant is still the caller's, but another
     writer's commit changed a file group it writes or the table's schema, so roll it
     back and write again against the table's current state, or give up.
