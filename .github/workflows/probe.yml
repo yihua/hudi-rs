@@ -1,0 +1,21 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+jobs:
+  r8:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.11'}
+      - run: |
+          set -o pipefail; mkdir -p $RUNNER_TEMP/t
+          R8_OUT=$RUNNER_TEMP/t cargo test -p hudi-core --lib --no-default-features test_r8_ -- --nocapture > $RUNNER_TEMP/r.txt 2>&1; c=$?
+          grep -E "^R8|^error|^test |panicked|^  *-->|test result" $RUNNER_TEMP/r.txt | cut -c1-900; exit $c
+      - if: always()
+        run: |
+          cd $RUNNER_TEMP; python -m venv sp && sp/bin/pip -q install pyspark==3.5.5 setuptools
+          curl -sfLo rel.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/1.2.1/hudi-spark3.5-bundle_2.12-1.2.1.jar
+          export JAVA_HOME=$JAVA_HOME_17_X64 PYSPARK_PYTHON=$PWD/sp/bin/python PYSPARK_SUBMIT_ARGS="--driver-memory 4g --jars $PWD/rel.jar pyspark-shell"
+          sp/bin/python $GITHUB_WORKSPACE/crates/core/tests/zz/spark.py $PWD/t 2>e.txt || { echo "R8 Spark script failed"; tail -30 e.txt | cut -c1-300; }

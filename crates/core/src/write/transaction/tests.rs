@@ -7265,3 +7265,147 @@ async fn test_commit_schema_changed_after_first_check_refused() {
         assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
     }
 }
+
+/// Every row read from the table at `uri`, with how the reader lists files.
+async fn r8_rows(uri: &str, metadata: Option<&str>) -> String {
+    let options: Vec<(&str, &str)> = metadata
+        .map(|v| ("hoodie.metadata.enable", v))
+        .into_iter()
+        .collect();
+    let table = Table::new_with_options(uri, options).await.unwrap();
+    let used = table.is_metadata_table_enabled();
+    let read = match table.read(&ReadOptions::new()).await {
+        Err(error) => return format!("metadata table used {used}: ERROR {error}"),
+        Ok(read) => read,
+    };
+    let mut rows = Vec::new();
+    for batch in read {
+        let ids = arrow_cast::cast(batch.column_by_name("id").unwrap(), &DataType::Utf8).unwrap();
+        let ids = ids.as_any().downcast_ref::<StringArray>().unwrap().clone();
+        let values = batch.column_by_name("value").unwrap().clone();
+        let values = values.as_any().downcast_ref::<Int64Array>().unwrap().clone();
+        for row in 0..batch.num_rows() {
+            if !ids.value(row).starts_with("later") {
+                rows.push((ids.value(row).to_string(), values.value(row)));
+            }
+        }
+    }
+    rows.sort();
+    format!("metadata table used {used}: {rows:?}")
+}
+
+fn r8_files(dir: &Path, instant: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for city in ["sf", "nyc", "la"] {
+        for entry in std::fs::read_dir(dir.join(format!("city={city}"))).into_iter().flatten() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if name.contains(instant) && !name.starts_with('.') {
+                found.push(format!("city={city}/{name}"));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A write stalls past its heartbeat expiry, another writer rolls it back, and
+/// the stalled write then stores its data files. Prints what it leaves.
+#[tokio::test]
+async fn test_r8_stalled_write_leftovers() {
+    let out = std::env::var("R8_OUT").unwrap();
+    let options = [
+        ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+        ("hoodie.client.heartbeat.tolerable.misses", "2"),
+        ("hoodie.keep.min.commits", "2"),
+        ("hoodie.keep.max.commits", "3"),
+        ("hoodie.metadata.compact.max.delta.commits", "1"),
+    ];
+    for metadata in [false, true] {
+        for upsert in [false, true] {
+            for stall in [false, true] {
+                let name = format!(
+                    "{}_{}_{}",
+                    if upsert { "upsert" } else { "append" },
+                    if metadata { "mdt" } else { "nomdt" },
+                    if stall { "stall" } else { "control" }
+                );
+                let dir = std::path::PathBuf::from(&out).join(&name);
+                std::fs::create_dir_all(&dir).unwrap();
+                let uri = dir.to_str().unwrap().to_string();
+                create_table(&dir, metadata).await;
+                let mut table = Table::new_with_options(&uri, options).await.unwrap();
+                table.append([batch("sf", &[("a", 1), ("b", 2)])]).await.unwrap();
+                let other_uri = other_process_uri(&dir);
+                let task = async move {
+                    if stall {
+                        // Blocks the only thread, so the heartbeat stops as it
+                        // does when the process is suspended.
+                        std::thread::sleep(std::time::Duration::from_millis(3500));
+                    }
+                    let mut other = Table::new_with_options(&other_uri, options).await.unwrap();
+                    let got = other.append([batch("nyc", &[("later0", 0)])]).await;
+                    println!("R8 other writer (stall {stall}) returned {:?}", got.map(|r| r.num_writes).map_err(|e| e.to_string()));
+                };
+                let store = BeforeRequestStore::before_put(
+                    table.file_system_view.storage.object_store.clone(),
+                    |path| {
+                        let path = path.as_ref();
+                        !path.contains(".hoodie") && path.ends_with(".parquet")
+                    },
+                    task.boxed(),
+                );
+                set_store(&mut table, store.clone());
+                let before = std::fs::read_dir(dir.join(".hoodie/timeline")).unwrap().count();
+                let result = if upsert {
+                    table
+                        .upsert([batch("sf", &[("a", 100)]), batch("la", &[("d", 4)])])
+                        .await
+                } else {
+                    table.append([batch("la", &[("d", 4)])]).await
+                };
+                println!("R8 {name} | hook ran {} | timeline files before {before}", !store.is_armed());
+                println!("R8 {name} | stalled write returned: {:?}", result.as_ref().map(|r| r.num_writes).map_err(|e| e.to_string()));
+                // The instant whose files were stored by the write under test.
+                let mut instants: Vec<String> = Vec::new();
+                for city in ["sf", "la"] {
+                    for entry in std::fs::read_dir(dir.join(format!("city={city}"))).into_iter().flatten() {
+                        let file = entry.unwrap().file_name().to_string_lossy().into_owned();
+                        if file.ends_with(".parquet") && !file.starts_with('.') {
+                            instants.push(instant_of(&file));
+                        }
+                    }
+                }
+                instants.sort();
+                instants.dedup();
+                let instant = instants.last().unwrap().clone();
+                println!("R8 {name} | rollback plans {} | newest data instant {instant} | its timeline files {:?} | its data files {:?}",
+                    rollback_plans(&dir), instant_files(&dir.join(".hoodie/timeline"), &instant), r8_files(&dir, &instant));
+                for (when, writes, retry) in [("right after", 0, false), ("right after an immediate retry", 0, true), ("retry, then 5 later commits", 5, false)] {
+                    let mut later = Table::new_with_options(&other_process_uri(&dir), options).await.unwrap();
+                    if retry && stall {
+                        let retried = if upsert {
+                            later.upsert([batch("sf", &[("a", 100)]), batch("la", &[("d", 4)])]).await
+                        } else {
+                            later.append([batch("la", &[("d", 4)])]).await
+                        };
+                        println!("R8 {name} | retry returned {:?}", retried.map(|r| r.num_writes).map_err(|e| e.to_string()));
+                    }
+                    for i in 0..writes {
+                        later.append([batch("nyc", &[(&format!("later{when}{i}"), 0)])]).await.unwrap();
+                    }
+                    let mut completed: Vec<String> = std::fs::read_dir(dir.join(".hoodie/timeline")).unwrap()
+                        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                        .filter(|n| n.ends_with(".commit")).collect();
+                    completed.sort();
+                    println!("R8 {name} | {when} | oldest active commit {} | archived past it {} | leftover files {:?}",
+                        completed[0], completed[0].as_str() > instant.as_str(), r8_files(&dir, &instant));
+                    println!("R8 {name} | {when} | default reader, {}", r8_rows(&uri, None).await);
+                    if metadata {
+                        println!("R8 {name} | {when} | hoodie.metadata.enable=false, {}", r8_rows(&uri, Some("false")).await);
+                    }
+                }
+                let _ = std::fs::remove_file(dir.join(".hoodie/other-process"));
+            }
+        }
+    }
+}
