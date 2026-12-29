@@ -1,0 +1,41 @@
+name: Timestamp unit checks
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_TEST_DEBUG: '0'}
+jobs:
+  full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with: {repository: yihua/hudi-rs, ref: 84ec9ba728fe19f84f38de88a11a65cb8fbcc553, persist-credentials: false}
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler libclang-dev
+      - run: cargo fmt --all -- --check
+      - if: always()
+        run: cargo clippy -p hudi-core --all-targets --all-features -- -D warnings
+      - if: always()
+        run: cargo test --no-fail-fast --all-targets --all-features --workspace
+  plain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {repository: yihua/hudi-rs, ref: 84ec9ba728fe19f84f38de88a11a65cb8fbcc553, persist-credentials: false}
+      - run: sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler
+      - run: cargo clippy -p hudi-core --lib --no-default-features -- -D warnings
+      - if: always()
+        run: cargo test -p hudi-core --lib --no-default-features --no-fail-fast
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with: {repository: yihua/hudi-rs, ref: 84ec9ba728fe19f84f38de88a11a65cb8fbcc553, persist-credentials: false}
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler libclang-dev
+      - run: |
+          F=crates/core/src/statistics/mod.rs; cp $F /tmp/fix.rs
+          git fetch -q --depth 1 https://github.com/yihua/hudi-rs 3a7aa679857480b6a72ffdf66750ce8d3ff58c4c; git show FETCH_HEAD:$F > /tmp/before.rs
+          git fetch -q --depth 1 https://github.com/apache/hudi-rs 0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a; git show FETCH_HEAD:$F > /tmp/main.rs
+          grep -v "ConvertedType::TIMESTAMP_MI" /tmp/fix.rs > /tmp/noconverted.rs; diff /tmp/fix.rs /tmp/noconverted.rs | cat
+          T="cargo test -p hudi-core --all-features --no-fail-fast --test statistics_tests --test table_read_filter_pushdown_tests timestamp"
+          for v in main before noconverted fix; do cp /tmp/$v.rs $F; $T > $v.txt 2>&1; grep -aE "^test |left:|right:|assertion|panicked|test result|^error" $v.txt | cut -c1-500 | sed "s/^/PROOF $v: /"; done
