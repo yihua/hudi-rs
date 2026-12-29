@@ -863,6 +863,95 @@ async fn test_upsert_and_update_map_column() {
     }
 }
 
+/// `id`, one UTC timestamp per row inside a struct, a list and a map, and `v`.
+fn nested_timestamp_batch(rows: &[(&str, i64)], version: i64) -> RecordBatch {
+    use arrow::array::{MapArray, StructArray, TimestampMicrosecondArray};
+    use arrow::buffer::OffsetBuffer;
+    let times: ArrayRef = Arc::new(
+        TimestampMicrosecondArray::from_iter_values(rows.iter().map(|(_, t)| *t))
+            .with_timezone("UTC"),
+    );
+    let field = |name| Arc::new(Field::new(name, times.data_type().clone(), true));
+    let one_each = || OffsetBuffer::from_lengths(rows.iter().map(|_| 1));
+    let keys: ArrayRef = Arc::new(StringArray::from(vec!["k"; rows.len()]));
+    let entries = StructArray::from(vec![
+        (Arc::new(Field::new("keys", DataType::Utf8, false)), keys),
+        (field("values"), times.clone()),
+    ]);
+    let entry = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+    let ids: Vec<_> = rows.iter().map(|(id, _)| *id).collect();
+    RecordBatch::try_from_iter_with_nullable([
+        ("id", Arc::new(StringArray::from(ids)) as ArrayRef, false),
+        (
+            "s",
+            Arc::new(StructArray::from(vec![(field("at"), times.clone())])),
+            true,
+        ),
+        (
+            "l",
+            Arc::new(ListArray::new(
+                field("item"),
+                one_each(),
+                times.clone(),
+                None,
+            )),
+            true,
+        ),
+        (
+            "m",
+            Arc::new(MapArray::new(entry, one_each(), entries, None, false)),
+            true,
+        ),
+        (
+            "v",
+            Arc::new(Int64Array::from(vec![version; rows.len()])),
+            false,
+        ),
+    ])
+    .unwrap()
+}
+
+/// Rows from a log file hold nested UTC timestamps with the same type as the base file's.
+#[tokio::test]
+async fn test_merge_on_read_reads_and_compacts_nested_utc_timestamps() {
+    use arrow::array::AsArray;
+    use arrow::datatypes::TimestampMicrosecondType;
+    async fn read(table: &Table) -> Vec<(String, [i64; 3])> {
+        let mut rows = Vec::new();
+        for batch in table.read(&ReadOptions::new()).await.unwrap() {
+            let column = |name| batch.column_by_name(name).unwrap();
+            let time =
+                |array: &ArrayRef, i| array.as_primitive::<TimestampMicrosecondType>().value(i);
+            for i in 0..batch.num_rows() {
+                let times = [
+                    time(column("s").as_struct().column(0), i),
+                    time(&column("l").as_list::<i32>().value(i), 0),
+                    time(column("m").as_map().value(i).column(1), 0),
+                ];
+                rows.push((column("id").as_string::<i32>().value(i).to_string(), times));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    let dir = tempdir().unwrap();
+    let mut table = new_table(&dir, TableTypeValue::MergeOnRead).await;
+    table
+        .append([nested_timestamp_batch(&[("a", 1), ("b", 2)], 1)])
+        .await
+        .unwrap();
+    table
+        .upsert([nested_timestamp_batch(&[("a", 3)], 2)])
+        .await
+        .unwrap();
+    let expected = vec![("a".to_string(), [3; 3]), ("b".to_string(), [2; 3])];
+    assert_eq!(read(&table).await, expected);
+
+    assert_eq!(table.compact().await.unwrap().num_log_files, 1);
+    assert_eq!(read(&table).await, expected);
+}
+
 /// `map<utf8, struct<x: int64>>` in the arrow-rs `entries`/`keys`/`values` shape.
 fn struct_map() -> DataType {
     let value = Field::new(
