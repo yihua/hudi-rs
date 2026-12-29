@@ -1837,7 +1837,8 @@ fn completion_time(timeline: &Path, requested: &str) -> Option<String> {
 // N2: rs lists a Spark savepoint and its archival stops at it, and Spark sees
 // an rs delete. N3: Spark's restore also takes the metadata table rs wrote back
 // to the savepoint, and both engines read what rs writes next. Each runs on table
-// versions 8 and 9, and the table keeps its version.
+// versions 8 and 9, and the table keeps its version. N4: Spark's restore upgrades
+// a version 8 table to 9, as it does by default, and rs goes on with that table.
 // ---------------------------------------------------------------------------
 
 fn spark_savepoint(env: &SparkEnv, path: &Path, op: &str, args: &[&str]) {
@@ -2083,6 +2084,83 @@ async fn parity_n3_spark_restores_a_table_with_an_rs_metadata_table() {
             "[{table_type:?} v{version}] spark read"
         );
         assert_eq!(table_version(path), version.to_string(), "[{table_type:?}]");
+    }
+}
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_n4_rs_goes_on_after_a_spark_restore_upgrades_the_table() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let metadata_table = path.join(".hoodie/metadata");
+        let mut table = rs_create_version(path, table_type.clone(), 8).await;
+        let upsert = |ts, fare| [batch(&[row("a", Some("sf"), ts, fare)])];
+        table
+            .append([batch(&[
+                row("a", Some("sf"), 1, 10),
+                row("b", Some("nyc"), 1, 20),
+            ])])
+            .await
+            .unwrap();
+        table.upsert(upsert(2, 11)).await.unwrap();
+        let savepoint = table
+            .create_savepoint(SavepointOptions::default())
+            .await
+            .unwrap();
+        let at_savepoint = rs_read(path).await;
+        table.upsert(upsert(3, 12)).await.unwrap();
+        assert_eq!(table_version(path), "8", "[{table_type:?}]");
+        assert_eq!(table_version(&metadata_table), "8", "[{table_type:?}]");
+
+        let instant = savepoint.requested_time.clone();
+        let restore = ["--instant", instant.as_str(), "--auto-upgrade"];
+        spark_savepoint(&env, path, "rollback", &restore);
+        assert_eq!(table_version(path), "9", "[{table_type:?}]");
+        assert_eq!(table_version(&metadata_table), "9", "[{table_type:?}]");
+        assert_eq!(
+            rs_read(path).await,
+            at_savepoint,
+            "[{table_type:?}] rs read after the restore"
+        );
+
+        let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            table.savepoints().await.unwrap(),
+            [savepoint],
+            "[{table_type:?}] rs lists its savepoint"
+        );
+        table.upsert(upsert(5, 13)).await.unwrap();
+        table
+            .append([batch(&[row("c", Some("sf"), 5, 30)])])
+            .await
+            .unwrap();
+        let expected = vec![
+            row("a", Some("sf"), 5, 13),
+            row("b", Some("nyc"), 1, 20),
+            row("c", Some("sf"), 5, 30),
+        ];
+        assert_eq!(rs_read(path).await, expected, "[{table_type:?}] rs read");
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "[{table_type:?}] spark read"
+        );
+
+        let latest = table
+            .create_savepoint(SavepointOptions::default())
+            .await
+            .unwrap();
+        table.delete_savepoint(&instant).await.unwrap();
+        assert_eq!(
+            spark_show_savepoints(&env, path),
+            vec![latest.requested_time],
+            "[{table_type:?}] spark lists the savepoint rs created on version 9"
+        );
     }
 }
 
