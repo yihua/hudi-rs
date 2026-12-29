@@ -1249,6 +1249,74 @@ def compaction_dropped_mdt():
     guarded("C-compaction-dropped-mdt", body)
 
 
+def delete_then_write(table_type, stage_name):
+    """The doc steps for a delete that the record index still counts as done,
+    then the next write of one of its keys."""
+
+    def body(case):
+        uri = create(table_type, True)
+        instant = reach_a(case, uri, "delete", stage_name, "settings")
+        if not instant:
+            return
+        exact_doc_files(uri)
+        case.say(f"doc step 2: {brief(read(uri))}")
+        ok, out = attempt(lambda: run_op(HudiTable(uri), "delete"))
+        case.say(f"doc step 3 returns {out}")
+        case.say(f"rows: {brief(read(uri))}")
+        saved = Saved(uri)
+        for label, f in {
+            "upsert a=111": lambda t: t.upsert(tab([("a", "sf", 111)])),
+            "delete_keys(a)": lambda t: t.delete_keys(["a"]),
+            "update a": lambda t: t.update("id = 'a'", {"value": 7}),
+        }.items():
+            saved.back()
+            ok, out = attempt(lambda f=f: f(HudiTable(uri)))
+            rows = read(uri)
+            keys = [r[0] for r in rows]
+            case.verdict(
+                len(set(keys)) == len(keys), f"{label}: {str(out)[:190]} -> {brief(rows)}"
+            )
+
+    guarded(f"D-delete {table_type} {stage_name}", body)
+
+
+def staged_a(mdt, stage_name):
+    """Text A about a staged write whose statuses the caller still has."""
+
+    def body(case):
+        uri = create("cow", mdt)
+        keep = tempfile.mktemp(dir=WORK)
+        steps = [["start", "insert", "g", keep], ["commit", "g"]]
+        t = Proc(uri, steps, hk=hook("P", DONE, "p", 1, NOT_MDT))
+        if not t.paused():
+            case.verdict(False, f"not paused {t.end()}")
+            return
+        with open(keep, "rb") as f:
+            instant, statuses = pickle.load(f)
+        time.sleep(1.5)
+        hk = STAGES[stage_name]
+        Proc(uri, [["write", [("z", "sf", 0)]]], SHORT, hk).end()
+        t.go()
+        case.say(f"T says {t.end()[1]}; {rollback_files(uri)}")
+        ok, out = attempt(lambda: HudiTable(uri).append(tab(NEXT)))
+        case.say(f"append: {'DONE' if ok else out[:90]}")
+        ok, out = attempt(lambda: HudiTable(uri).recommit(instant, statuses, SCHEMA))
+        case.say(f"recommit(T, all statuses): {out}")
+        expected = STAGED["insert"][3]
+        case.say(f"rows: {brief(read(uri))}"[:120])
+        exact_doc_files(uri)
+        if stage_name[0] != "0":
+            if isinstance(read(uri), str):
+                case.say("read fails; metadata table dropped by hand")
+                drop_mdt_by_hand(uri)
+            ok, out = attempt(lambda: run_op(HudiTable(uri), "append", again=True))
+            case.say(f"doc step 3: {out}")
+        if check_rows(case, uri, expected, "doc steps"):
+            later_writes(case, uri, expected, "doc steps")
+
+    guarded(f"D-staged mdt={'yes' if mdt else 'no'} {stage_name}", body)
+
+
 def main():
     with open(os.path.join(WORK, "shim.c"), "w") as f:
         f.write(SHIM)
@@ -1260,36 +1328,12 @@ def main():
         "U", r"/\.hoodie/metadata/record_index/.*\.log\.", "f", 1
     )
     jobs = []
-    no_stats = dict(column_stats_enabled=False)
-    no_rli = dict(record_index_enabled=False)
     for table_type in ("cow", "mor"):
-        for op in ("append", "upsert", "delete", "overwrite", "update"):
-            for s in ("4-one-mdt-log-gone", "4r-only-rli-logs-left", "4e-one-rli-log-EIO"):
-                jobs.append((twice_index, table_type, s, op, {}))
-            for s in ("2-some-deleted", "3-data-gone", "4-one-mdt-log-gone"):
-                jobs.append((rebuilt_by_hand, table_type, s, op))
-        jobs.append((twice_index, table_type, "4-one-mdt-log-gone", "delete", no_stats))
-        jobs.append((twice_index, table_type, "4-one-mdt-log-gone", "delete", no_rli))
-        for s in ("0-before-inflight", "1-none-deleted", "2-some-deleted"):
-            jobs.append((written_meanwhile, table_type, s, "staged"))
-            if table_type == "mor":
-                jobs.append((written_meanwhile, table_type, s, "compact"))
-        for mdt in (True, False):
-            for op in ("append", "upsert", "delete", "overwrite", "update"):
-                for s in ("0-before-inflight", "5-before-complete"):
-                    jobs.append((exact_names, table_type, mdt, None, op, s))
-            for op in ("upsert", "delete", "overwrite", "dpo", "update"):
-                for s in ("0-before-inflight", "1-none-deleted", "2-some-deleted"):
-                    jobs.append((exact_names, table_type, mdt, "city", op, s))
+        for s in ("4-one-mdt-log-gone", "4r-only-rli-logs-left", "4e-one-rli-log-EIO"):
+            jobs.append((delete_then_write, table_type, s))
     for mdt in (True, False):
         for s in ("0-before-inflight", "2-some-deleted", "5-before-complete"):
-            jobs.append((rollback_killed, mdt, s))
-        jobs.append((some_statuses, mdt))
-        jobs.append((case_two_staged, mdt))
-        for where in ("first-data-file", "second-data-file"):
-            for table_type in ("cow", "mor"):
-                jobs.append((case_b, table_type, mdt, "append", where))
-    jobs.append((compaction_dropped_mdt,))
+            jobs.append((staged_a, mdt, s))
     print(f"{len(jobs)} cases, folder {WORK}")
     with ThreadPoolExecutor(6) as pool:
         for future in [pool.submit(*job) for job in jobs]:
