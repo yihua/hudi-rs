@@ -1,0 +1,20 @@
+name: Probe
+on: [push]
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: git fetch -q https://github.com/apache/hudi-rs.git main pull/1698/head
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: |
+          for v in head cand; do
+            git worktree add -q --detach $RUNNER_TEMP/$v 6a0088f925c32e876b14502cc3b1ed2d43b513fa
+            cp crates/core/tests/zz_probe.rs $RUNNER_TEMP/$v/crates/core/tests/
+          done
+          cp crates/core/tests/zz/cand_mod.rs $RUNNER_TEMP/cand/crates/core/src/write/rewrite/mod.rs
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          for v in head cand; do (cd $RUNNER_TEMP/$v && touch crates/core/src/lib.rs && WHO=$v cargo test -p hudi-core --no-default-features --test zz_probe -- --nocapture); done
+          cd $RUNNER_TEMP/cand && git diff --stat && cargo test -p hudi-core --no-default-features --lib write:: 2>&1 | tail -15 && cargo test -p hudi-core --no-default-features --test table_write_tests 2>&1 | tail -15
