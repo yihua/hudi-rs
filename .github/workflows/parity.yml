@@ -1,0 +1,28 @@
+name: Parity
+on: [push]
+permissions: {contents: read}
+jobs:
+  parity:
+    strategy:
+      fail-fast: false
+      matrix: {side: [main, fix], hudi: ['1.1.1', '1.2.1']}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        if: matrix.side == 'main'
+        with: {repository: apache/hudi-rs, ref: fb5926919a9c656686f63d39a877d71aabc2042e, path: base}
+      - if: matrix.side == 'main'
+        run: rm -rf crates/core/src && cp -r base/crates/core/src crates/core/src && rm -rf base && git status --short | head -20
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: {version: "0.7.19", enable-cache: false}
+      - run: sudo apt-get update -q && sudo apt-get install -yq clang libclang-dev protobuf-compiler
+      - run: |
+          uv venv -q --python 3.12 "$RUNNER_TEMP/spark" && uv pip install -q --python "$RUNNER_TEMP/spark/bin/python" pyspark==3.5.5
+          jar=hudi-spark3.5-bundle_2.12-${{ matrix.hudi }}.jar
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$jar" "https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/${{ matrix.hudi }}/$jar"
+          { echo "SPARK_HOME=$RUNNER_TEMP/spark/lib/python3.12/site-packages/pyspark"; echo "PYSPARK_PYTHON=$RUNNER_TEMP/spark/bin/python"
+            echo "HUDI_PARITY_JAVA_HOME=$JAVA_HOME_17_X64"; echo "HUDI_SPARK_BUNDLE=$RUNNER_TEMP/$jar"; } >> "$GITHUB_ENV"
+      - run: cargo test -p hudi-core --test spark_parity_tests --no-run
+      - run: HUDI_SPARK_PARITY=1 cargo test -p hudi-core --test spark_parity_tests -- --ignored --test-threads=1 --nocapture
