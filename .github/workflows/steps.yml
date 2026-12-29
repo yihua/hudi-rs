@@ -1,0 +1,22 @@
+name: Steps
+on: [push]
+permissions: {contents: read, actions: read}
+jobs:
+  spark:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          cd $RUNNER_TEMP; A=python-artifact-ubuntu-22.04-arm-3.10
+          for p in main:52450572431 other:52410696124; do mkdir w-${p%%:*}; gh run download ${p##*:} -R apache/hudi-rs -n $A -D w-${p%%:*}; done; find w-* -name "*.whl"
+          python -m venv main && main/bin/pip -q install pyspark==4.1.4 pyarrow datafusion==55.* $(find w-main -name "*.whl" | head -1)
+          python -m venv other && other/bin/pip -q install pyarrow datafusion==55.* $(find w-other -name "*.whl" | head -1)
+          python -m venv old && old/bin/pip -q install hudi==0.7.0 pyarrow
+          curl -sfLo hudi.jar https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark4.1-bundle_2.13/1.2.1/hudi-spark4.1-bundle_2.13-1.2.1.jar
+          JAVA=$(env | grep -E '^JAVA_HOME_17' | head -1 | cut -d= -f2); echo "JAVA_HOME=$JAVA" >> $GITHUB_ENV; echo "PYSPARK_PYTHON=$RUNNER_TEMP/main/bin/python" >> $GITHUB_ENV
+          echo "PYSPARK_SUBMIT_ARGS=--driver-memory 4g --jars $RUNNER_TEMP/hudi.jar pyspark-shell" >> $GITHUB_ENV
+      - run: cd $RUNNER_TEMP && $PYSPARK_PYTHON $GITHUB_WORKSPACE/spark2/steps.py $RUNNER_TEMP/old/bin/python 2>err1.txt; tail -15 err1.txt | cut -c1-300
