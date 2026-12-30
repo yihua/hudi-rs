@@ -1,0 +1,16 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+env: {CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_TERM_COLOR: never}
+jobs:
+  partial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - run: |
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/target
+          for x in main:0f33e1eda14fc2baaa03f1bc0aeba2a6c158aa6a pr:HEAD~1 fix:HEAD~1; do b=${x%%:*}; git worktree add -q --detach $RUNNER_TEMP/$b ${x#*:}; cp crates/core/tests/zz_probe.rs $RUNNER_TEMP/$b/crates/core/tests/; cd $RUNNER_TEMP/$b; [ $b = fix ] && cp $GITHUB_WORKSPACE/cow-fix.rs crates/core/src/write/rewrite/cow.rs; git log -1 --format="$b %h"; cargo clean -q -p hudi-core 2>/dev/null || true
+            cargo test -p hudi-core --no-default-features --features arrow/chrono-tz --test zz_probe -- --nocapture > $RUNNER_TEMP/r.txt 2>&1 || echo "$b failed"; grep -E -A3 "P8 |^error|panicked|^test result" $RUNNER_TEMP/r.txt | grep -v "^--" | sed "s/^.*P8 /P8 /; s/^/[$b] /" | cut -c1-420; cd $GITHUB_WORKSPACE; done
+          cd $RUNNER_TEMP/fix; cargo fmt --all -- --check > /dev/null && echo '[fix] fmt ok'; rm crates/core/tests/zz_probe.rs; cargo test -p hudi-core --no-default-features --features arrow/chrono-tz --test table_write_tests > w.txt 2>&1; grep -E '^test result|FAILED|^error' w.txt | sed 's/^/[fix] write tests: /'
