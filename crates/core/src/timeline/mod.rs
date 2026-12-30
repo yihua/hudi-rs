@@ -36,7 +36,7 @@ use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
-use crate::metadata::clean::CleanMetadata;
+use crate::metadata::clean::{CleanMetadata, CleanerPlan};
 use crate::metadata::table::SOLO_COMMIT_TIMESTAMP;
 use crate::schema::resolver::{
     resolve_avro_schema_from_commit_metadata, resolve_data_schema_from_commit_metadata,
@@ -142,6 +142,7 @@ pub(crate) struct ListedInstants {
     /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
     /// DataFusion scan plans more than once per query.
     pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
+    pub inflight_cleans: Vec<Instant>,
     /// Completed savepoints, in requested-time order.
     pub savepoints: Vec<Instant>,
     /// The latest completed commit in this listing, which is also the last of
@@ -269,6 +270,14 @@ impl Timeline {
             None,
             None,
         )?;
+        let inflight_cleans = TimelineSelector::actions_in_range(
+            &[Action::Clean],
+            &[State::Inflight],
+            self.hudi_configs.clone(),
+            None,
+            None,
+        )?;
+        let completed_cleans = TimelineLoader::instants_from_files(&files, &cleans, false);
         let savepoints = TimelineSelector::actions_in_range(
             &[Action::Savepoint],
             &[State::Completed],
@@ -289,9 +298,14 @@ impl Timeline {
                 false,
             ),
             latest: TimelineLoader::latest_instant_time(&files),
-            latest_clean: TimelineLoader::instants_from_files(&files, &cleans, true)
+            inflight_cleans: TimelineLoader::instants_from_files(&files, &inflight_cleans, false)
                 .into_iter()
-                .next(),
+                .filter(|inflight| {
+                    let mut completed = completed_cleans.iter();
+                    completed.all(|clean| clean.requested_time != inflight.requested_time)
+                })
+                .collect(),
+            latest_clean: completed_cleans.last().cloned(),
             retained_by_latest_clean: Arc::default(),
             savepoints: TimelineLoader::instants_from_files(&files, &savepoints, false),
             // The same instant `set_active_instants` ends `completed_commits` with.
@@ -786,33 +800,63 @@ impl Timeline {
     /// commit was requested before the clean, which kept only the newest file
     /// versions it saw and so may have removed the ones the read needs.
     ///
-    /// The clean comes from the listing the handle opened on, so the check and
+    /// A clean that is inflight may have deleted some of its files, so it bounds
+    /// the timestamp too, by its plan.
+    ///
+    /// The cleans come from the listing the handle opened on, so the check and
     /// the plan it guards see the same timeline.
     pub(crate) async fn validate_timestamp_as_of(
         &self,
         timestamp: &str,
         left_out: Option<&str>,
     ) -> Result<()> {
-        let Some(clean) = &self.listed.latest_clean else {
-            return Ok(());
+        if let Some(clean) = &self.listed.latest_clean {
+            let retained = self
+                .listed
+                .retained_by_latest_clean
+                .get_or_try_init(|| self.retained_by_clean(clean))
+                .await?;
+            self.ensure_retained(clean, retained.as_deref(), timestamp, left_out)?;
+        }
+        for clean in &self.listed.inflight_cleans {
+            let retained = self.retained_by_clean(clean).await?;
+            self.ensure_retained(clean, retained.as_deref(), timestamp, left_out)?;
+        }
+        Ok(())
+    }
+
+    async fn retained_by_clean(&self, clean: &Instant) -> Result<Option<String>> {
+        let read = async {
+            if clean.state == State::Completed {
+                let bytes = self.load_instant_bytes(clean).await?;
+                let metadata = CleanMetadata::from_avro_bytes(&bytes)?;
+                Ok(metadata.earliest_commit_to_retain().map(str::to_string))
+            } else {
+                let requested = Instant {
+                    state: State::Requested,
+                    ..clean.clone()
+                };
+                let bytes = self.load_instant_bytes(&requested).await?;
+                let plan = CleanerPlan::from_avro_bytes(&bytes)?;
+                Ok(plan.earliest_retained().map(str::to_string))
+            }
         };
-        let retained = self
-            .listed
-            .retained_by_latest_clean
-            .get_or_try_init(|| async {
-                self.load_instant_bytes(clean)
-                    .await
-                    .and_then(|bytes| CleanMetadata::from_avro_bytes(&bytes))
-                    .map(|metadata| metadata.earliest_commit_to_retain().map(str::to_string))
-                    .map_err(|e| {
-                        CoreError::Timeline(format!(
-                            "Failed to read clean instant {}: {e}",
-                            clean.requested_time
-                        ))
-                    })
-            })
-            .await?;
-        match retained.as_deref() {
+        read.await.map_err(|e: CoreError| {
+            CoreError::Timeline(format!(
+                "Failed to read clean instant {}: {e}",
+                clean.requested_time
+            ))
+        })
+    }
+
+    fn ensure_retained(
+        &self,
+        clean: &Instant,
+        retained: Option<&str>,
+        timestamp: &str,
+        left_out: Option<&str>,
+    ) -> Result<()> {
+        match retained {
             Some(retained) if timestamp < retained => Err(CoreError::InvalidValue(format!(
                 "Cleaner cleaned up the timestamp of interest: '{timestamp}' is earlier than \
                  '{retained}', the earliest commit retained by clean {}. Please ensure \

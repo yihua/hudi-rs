@@ -35,6 +35,7 @@ use crate::file_group::file_slice::FileSlice;
 use crate::metadata::table::records::FilesPartitionRecord;
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
 use crate::table::file_pruner::FilePruner;
@@ -44,6 +45,12 @@ use crate::timeline::view::TimelineView;
 use crate::write::metadata::ColumnStatsSource;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
+
+pub(crate) struct PartitionListing {
+    pub file_names: HashSet<String>,
+    pub file_groups: Vec<FileGroup>,
+    pub undecided: HashSet<String>,
+}
 
 /// A view of the Hudi table's data files (files stored outside the `.hoodie/` directory) in the file system. It provides APIs to load and
 /// access the file groups and file slices.
@@ -606,6 +613,34 @@ impl FileSystemView {
             .place_archived_log_files(&mut file_groups)
             .await?;
         Ok((file_groups, undecided.into_iter().collect()))
+    }
+
+    pub(crate) async fn list_partition_on_storage(
+        &self,
+        partition_path: &str,
+        timeline_view: &TimelineView,
+    ) -> Result<PartitionListing> {
+        let listed = match self.storage.list_files(Some(partition_path)).await {
+            Ok(files) => files,
+            Err(StorageError::ObjectStoreError(object_store::Error::NotFound { .. })) => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let file_names = listed.iter().map(|file| file.name.clone()).collect();
+        let lister = FileLister::new(
+            self.hudi_configs.clone(),
+            self.storage.clone(),
+            PartitionPruner::empty(),
+        );
+        let mut file_groups =
+            lister.file_groups_from_listing(partition_path, listed, timeline_view, None)?;
+        let undecided = timeline_view
+            .place_archived_log_files(&mut file_groups)
+            .await?;
+        Ok(PartitionListing {
+            file_names,
+            file_groups,
+            undecided: undecided.into_iter().map(|(_, file_id)| file_id).collect(),
+        })
     }
 
     /// The file slices of the partition at `partition_path`, from `listed` or

@@ -56,7 +56,7 @@ pub(crate) mod sizing;
 pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
-pub use clean::CleanPlan;
+pub use clean::{CleanPlan, CleanResult};
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
 pub(crate) use keygen::ensure_supported_key_generator;

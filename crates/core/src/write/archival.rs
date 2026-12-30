@@ -198,8 +198,8 @@ pub(crate) async fn archive_timeline_if_needed(
     // A replacecommit's partitionToReplaceFileIds is what hides the file
     // groups it replaced; until a cleaner physically deletes those groups,
     // archiving it resurrects their rows. Java blocks archival at the first
-    // uncleaned replace instant; with no cleaner implemented, that means
-    // never archiving at or past the earliest active replacecommit.
+    // uncleaned replace instant. Which ones were cleaned is not looked up here
+    // yet, so nothing at or past the earliest active one is archived.
     let earliest_replace = completed
         .iter()
         .filter(|c| c.action == "replacecommit")

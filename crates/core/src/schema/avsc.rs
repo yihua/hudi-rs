@@ -139,6 +139,16 @@ vendored_schema!(
     "HoodieSavePointMetadata.avsc",
     "HoodieSavepointMetadata"
 );
+vendored_schema!(
+    hoodie_cleaner_plan_schema,
+    "HoodieCleanerPlan.avsc",
+    "HoodieCleanerPlan"
+);
+vendored_schema!(
+    hoodie_clean_metadata_schema,
+    "HoodieCleanMetadata.avsc",
+    "HoodieCleanMetadata"
+);
 // HoodieCompactionStrategy is inlined (Java keeps it in its own avsc file).
 vendored_schema!(
     hoodie_compaction_plan_schema,

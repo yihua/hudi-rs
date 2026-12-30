@@ -53,9 +53,9 @@ design as implemented in `crates/core/src/write/`.
 
 - Write bindings for C++ (the read path covers it; Python has the full write
   API).
-- Clustering and cleaning as *drivers* (hudi-rs interoperates with Spark-run
-  clustering and cleaning, but does not schedule or execute them natively);
-  log compaction; compaction strategies other than "every file slice with log
+- Clustering as a *driver* (hudi-rs interoperates with Spark-run clustering, but
+  does not schedule or execute it natively); cleaning as part of a write; log
+  compaction; compaction strategies other than "every file slice with log
   files"; metadata table timeline archival.
 - Multi-writer concurrency control beyond in-process locking; bootstrap
   tables; CDC-format writes; `delete_partition`.
@@ -559,9 +559,71 @@ known; a pending rollback or restore of a completed commit, since undoing that c
 makes an older slice the latest one; a replaced file group that would go whole but for a
 pending plan, a stray file or an unplaced log file, since Java's archiver takes a clean
 past the replacecommit as proof that the group is gone, archives the replacecommit, and
-the group is read again; a partition storage keeps under another path than its name, as it
-does for one with a `..` segment or a tab, since two plans can spell it differently; and
-the options in `UNSUPPORTED_OPTIONS`, when they are not at their default.
+the group is read again; a partition storage keeps under another path (**Paths** below);
+and the options in `UNSUPPORTED_OPTIONS`, when they are not at their default.
+
+#### Running a clean
+
+`Table::clean` finishes the pending cleans or, when there are none, runs a new one. The
+plan is stored before anything is deleted and stays pending until every file is gone and
+the metadata table knows, so the next run, here or in Spark, finishes one that stopped.
+
+1. Resolve what the metadata table write needs, so that a setting this writer refuses
+   surfaces before a file is gone.
+2. Under the table lock, list the timeline again and plan anew if anything but a commit or
+   delta commit changed. A commit that completes meanwhile leaves more to clean, not less,
+   and one that starts reads the latest slices, which no plan holds. Store
+   `{T}.clean.requested`, the plan as Java writes it, with the base path unescaped. Its
+   `savepointed_timestamps` name the savepoints it was made with, so that a later
+   incremental clean in Java finds those deleted since.
+3. Store `{T}.clean.inflight` and delete the files, without the lock. A file already gone
+   counts as deleted; one that is still there after an error fails the call.
+4. Under the lock, unless another run has completed the clean, write the metadata table's
+   delta commit at `T`, which marks the files deleted in `files` and `column_stats`, then
+   `{T}_{completion}.clean`. As in Java, `partition_stats` and `record_index` get nothing,
+   and the list of partitions stays as it is.
+
+Steps 2 and 4 run in their own task and keep the lock when the caller stops waiting: a
+store can finish a put whose caller is gone, and the next run would then complete the
+clean a second time.
+
+**Paths.** Before anything is deleted, each path of a plan must be inside this table,
+outside `.hoodie`, and in the partition the plan lists it under, which is where the
+metadata table drops it from. A partition that storage keeps under another path than its
+name, as it does for one with a `..` segment or a tab, is refused, both as one to delete
+from and in a pending compaction, log compaction or clustering plan. Two plans can spell
+such a partition differently, and the files one of them reads would not be recognized.
+Partitions that differ only in case are not detected, although a case-insensitive file
+system keeps them in one directory. Files are deleted by relative path from this table's
+own storage, so the plan of a table copied to another account applies to the copy.
+
+**Finishing a pending clean**, from here or from Java, runs steps 3 and 4 with the stored
+plan. A plan of an older version, or one that deletes partition directories or bootstrap
+source files, is refused. Java deletes whatever the plan names. Here nothing is deleted
+unless each file still on storage is proven unneeded: listed directly from its partition,
+it is in an earlier slice than the latest of its file group, or its file group was
+replaced, and neither a savepoint nor a pending compaction or clustering plan names it.
+The check never relies on the timeline or the metadata table alone, because a rollback,
+archived by now, can have made an older slice the latest one since the clean was planned.
+Partition discovery has no part in it either, as it passes over a partition named like one
+of Hudi's own directories.
+
+A metadata delta commit at `T` that completed in an earlier run is kept, since the plan
+never changes; what a crash left of one is deleted first. If the metadata table has an
+instant of another action at `T`, the clean is refused, because that cleanup would delete
+it. The columns come from the index definition too, as the files may have been indexed
+with other settings or under another schema.
+
+A clean refused this way stays pending until someone removes its inflight and requested
+files, and until then no other clean runs and the metadata table is not compacted. Files
+it had deleted are planned again by the next clean if the metadata table still lists them.
+
+**Time travel.** An inflight clean may have deleted any file of its plan, so
+`Timeline::validate_timestamp_as_of` refuses a read before the commit it retains, as for a
+completed one. Java looks at completed cleans only.
+
+**Left behind:** partition directories. Java deletes that of a partition with no live file
+group.
 
 ## 5. Metadata table
 
@@ -702,7 +764,7 @@ Colocated unit tests plus dedicated integration suites under
 | `table_write_rollback_tests.rs` | Marker writing, eager rollback of failed writes, orphan MDT cleanup, rollback plan/metadata files. |
 | `table_write_archival_tests.rs` | LSM archival trigger/layout (`manifest_N`, `_version_`, level-0 parquet), reads spanning archived instants, MDT archival skip. |
 | `table_write_savepoint_tests.rs` | Savepoint file lists (COW, MOR, across compaction and overwrite, metadata table on and off), refused commits, delete and recreate, crash leftovers, archival stopping at a savepoint. |
-| `table_write_clean_tests.rs` | Files each policy plans, and those savepoints, pending plans and stray files keep. |
+| `table_write_clean_tests.rs` | Files each policy plans, and those savepoints, pending plans and stray files keep, running a clean (COW, MOR, metadata table on and off), finishing or refusing a pending one, concurrent cleans. |
 | `table_write_tv9_tests.rs` | Table-version 9 specifics: property keys, ordering fields, V2 stats encoding; tv8 byte-stability. |
 | `table_write_sizing_tests.rs` | Small-file packing, insert bucket assignment, parallel/sequential write equivalence. |
 | `table_read_tests.rs` | Read semantics against checked-in fixture tables, including completion-time incremental queries and manual-reader/table-read agreement. |
@@ -776,7 +838,7 @@ crates/core/src/write/
   rewrite/compaction.rs
                 MOR compaction: plan, merge workers, inline/async triggers
   markers.rs    marker files (timeline-server-based format)
-  clean.rs      plan cleans
+  clean.rs      plan, run and finish cleans
   rollback.rs   eager rollback of failed writes
   archival.rs   LSM timeline archival
   savepoint.rs  create and delete savepoints

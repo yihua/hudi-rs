@@ -908,7 +908,9 @@ fn plan_clean_retaining(
         r#"{"type": "record", "name": "HoodieCleanerPlan", "fields": [
             {"name": "earliestInstantToRetain", "type": ["null", {"type": "record",
              "name": "HoodieActionInstant", "fields": [
-              {"name": "timestamp", "type": "string"}]}]},
+              {"name": "timestamp", "type": "string"},
+              {"name": "action", "type": "string"},
+              {"name": "state", "type": "string"}]}]},
             {"name": "policy", "type": "string"},
             {"name": "filePathsToBeDeletedPerPartition", "type": ["null", {"type": "map",
              "values": {"type": "array", "items": {"type": "record",
@@ -934,10 +936,11 @@ fn plan_clean_retaining(
         .collect();
     let dropped = dropped.iter().map(|p| Value::from(*p)).collect();
     let retained = retained.map_or(Value::Union(0, Box::new(Value::Null)), |retained| {
-        some(Value::Record(vec![(
-            "timestamp".into(),
-            Value::from(retained),
-        )]))
+        some(Value::Record(vec![
+            ("timestamp".into(), Value::from(retained)),
+            ("action".into(), Value::from("commit")),
+            ("state".into(), Value::from("COMPLETED")),
+        ]))
     });
     let mut plan = Record::new(&schema).unwrap();
     plan.put("earliestInstantToRetain", retained);
