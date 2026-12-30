@@ -1,0 +1,15 @@
+name: Probe
+on: [push]
+permissions: {contents: read}
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          set +e; export CARGO_PROFILE_DEV_DEBUG=0
+          rm crates/core/tests/zz_probe.rs
+          cargo test -p hudi-core --no-default-features --lib timeline::util::tests > t.txt 2>&1; c=$?
+          grep -E "^test |^test result|^error|panicked" t.txt | sed 's/^/[win] /'; exit $c
